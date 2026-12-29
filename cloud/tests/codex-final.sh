@@ -7,6 +7,7 @@
 #   ITEMS="1 7" tests/codex-final.sh     (a subset; default: all)
 #   KEEP_GOING=1 ...                     (run every item and report each failure, for a run against an old head)
 set -u
+umask 022 # (rows expect the permissions that a folder gets with that)
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
 ROOT=$(mktemp -d); STAMP=$(date +%s)-$$ # (the process too: runs started in one second must not share names, nor remove each other's state)
@@ -5529,7 +5530,7 @@ itemlnb() { # a push with --last-save of a folder with a filesystem in it that c
   note_start push && expect 0 v --json push V --last-save u0 --disk-wait 20 && unseen "" && touch V/null && sudo -n mount --bind /dev/null V/null || { cat out.txt err.txt; fail "the folder"; return 1; }
   for how in "" "--last-save u1 --disk-wait 20"; do echo "$how" > V/how; v --json push V $how > out.txt 2> err.txt; rc=$?; [ $rc = 0 ] && unseen 1 && [ -z "$(jget out.txt not_recorded)" ] || { bad "push $how"; return 1; }; done
   echo plain > V/how; v push V --last-save u2 --disk-wait 20 > out.txt 2> err.txt; rc=$?; [ $rc = 0 ] && grep -q "V/null.*couldn't be seen" err.txt || { bad "without --json"; return 1; }
-  echo late > V/how; g=$(gen_n); held record 2 late-unseen --json; [ "$rc" = 0 ] && moves late-unseen && notrec && unseen 1 && [ "$(wc -l < out.txt)" = 1 ] || { bad "the record is held up"; return 1; }
+  echo late > V/how; g=$(gen_n); held record 10 late-unseen --json; [ "$rc" = 0 ] && moves late-unseen && notrec && unseen 1 && [ "$(wc -l < out.txt)" = 1 ] || { bad "the record is held up"; return 1; }
   sudo -n umount V/null
   for e in "5 not-on-disk" "28 disk-full"; do
     note_start push && touch V/null && sudo -n mount --bind /dev/null V/null || { fail "the folder again"; return 1; }
@@ -7337,9 +7338,10 @@ itemnt14() { # a pull --delete doesn't take away the files of a folder whose pus
   # (the way on from "can't be told", with a note alone; and not with a path of the volume into the folder of all of it)
   rm -rf h/.sb-cloud V W; export SBCLOUD_NAME=$name-b; note_start first && unrecorded && expect 1 v pull d --delete --to V && echo x > h/.sb-cloud/other.json && expect 1 v sync V && rm h/.sb-cloud/other.json && expect 0 v pull --delete --to V && [ ! -f V/z ] || { cat out.txt err.txt; fail "pull --delete into a folder with a note alone"; return 1; }
   export SBCLOUD_NAME=$name
-  # (this volume's: a path's folder in the target that has no record yet)
-  rm -rf h/.sb-cloud V && mkdir -p h P && expect 0 v pull d --to P/V && echo mine > P/V/mine && python3 -I -c 'import glob, json
-p = glob.glob("h/.sb-cloud/*.json"); [open(f, "w").write("{}") for f in p]' || return 1
+  # (this volume's: a folder in the target that has no record yet. A path's, whose tag is taken off with its record: by that it would be refused)
+  rm -rf h/.sb-cloud V && mkdir -p h P && expect 0 v pull d --to P/V && echo mine > P/V/mine && python3 -I -c 'import glob, os
+p = glob.glob("h/.sb-cloud/*.json"); [open(f, "w").write("{}") for f in p]
+[os.removexattr("P/V", n) for n in (os.listxattr("P/V") if hasattr(os, "listxattr") else []) if n.startswith("user.sb-cloud.")]' || return 1
   for n in $(seq 40); do rm -rf h/.sb-cloud/*.publishing*; SBCLOUD_TEST_STEP=stop@$n v push P/V --force --delete-from-head=99999 > nt.out 2> nt.err; ls h/.sb-cloud/*.publishing > /dev/null 2>&1 && break; done
   echo unpushed > P/V/mine2; expect 1 v pull --delete --to P && [ -f P/V/mine2 ] || { cat nt.err out.txt err.txt; fail "a folder of this volume in the target"; return 1; }
 }
@@ -11780,6 +11782,381 @@ refused_prune() { # COMMAND
 }
 
 # ---------- which folder an entry is of ----------
+itemwd1() { wd_all ""; }
+itemwd2() { wd_all d/; }
+itemwd3() { wd_kinds; }
+itemwd4() { wd_btrfs; }
+itemwd5() { wd_races ""; }
+itemwd6() { wd_pulls; }
+itemwd7() { wd_no_tags; }
+itemwd8() { wd_hidden; }
+itemwd9() { wd_races d/; }
+itemwd10() { wd_new_ids; }
+itemwd11() { wd_copies; }
+itemwd12() { wd_gaps ""; }
+itemwd13() { wd_gaps d/; }
+itemwd14() { wd_vacated ""; }
+itemwd15() { wd_late ""; }
+itemwd16() { wd_late d/; }
+itemwd17() { wd_vacated d/; }
+itemwd18() { wd_late "" merges; }
+itemwd19() { wd_marked ""; }
+itemwd20() { wd_marked d/; }
+itemwd21() { wd_whose ""; }
+itemwd22() { wd_whose d/; }
+itemwd23() { wd_older ""; }
+itemwd24() { wd_older d/; }
+# V is v's folder (home h, see wf_new) with a disk of its own at V/data, W is somebody else's of the whole volume. $1: the volume's path that V has ("d/", or none)
+wd_new() { # the disk "one" is at V/data, with one, two and sub/three, which are HEAD's too; beside it x
+  local p=$1; rm -rf A V W h one.img; mkdir -p A/${p}data/sub V/data h; chmod 700 h; wn=$((${wn:-0} + 1)); export SBCLOUD_NAME=${wname:=$SBCLOUD_NAME}-w$wn
+  echo 1 > A/${p}data/one; echo 2 > A/${p}data/two; echo 3 > A/${p}data/sub/three; echo x > A/${p}x; echo z > A/z
+  wd_make one.img && wd_on one.img V/data && expect 0 $B init && expect 0 $B push A && expect 0 wf_v pull $([ -z "$p" ] || echo ${p%/}) --to V && expect 0 $B pull --to W && [ "$(cat V/data/one V/data/sub/three)" = "$(printf '1\n3')" ]; }
+wd_said() { python3 -I -c 'import json, sys; print(" ".join(d["path"] + ":" + d["state"] for d in json.load(open("out.txt")).get("other_disks", [])))'; }
+wd_is() { [ "$(wd_said)" = "$1" ] || { cat out.txt err.txt; fail "$where: it names '$(wd_said)', not '$1'"; return 1; }; }
+# (a push right after a pull can commit: the files' own times are new)
+wd_head() { $B cat "$p$1" 2> /dev/null || echo none; } # what HEAD has at $1
+wd_push() { local g; g=$(gen); expect "$1" wf_v push V || { fail "$where: a push"; return 1; }; [ "$2" = - ] || [ $(($(gen) - g)) = "$2" ] || { cat out.txt err.txt; fail "$where: a push moved HEAD by $(($(gen) - g)), not $2"; return 1; }; }
+wd_all() {
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_steps "$1"; local rc=$?; wd_end; return $rc; }
+wd_steps() {
+  local p=$1 where="the disk is there" n
+  wd_new "$p" && wd_push 0 - || { cat out.txt err.txt; fail "setting up"; return 1; }
+  # (while it is there all is as ever: what is deleted there is deleted)
+  rm V/data/two && echo 1b > V/data/one && wd_push 0 1 && wd_is "" && [ "$(wd_head data/two) $(wd_head data/one)" = "none 1b" ] && wd_push 0 0 && wd_is "" && [ "$(wf_tag V)" = "$(wf_tag V/data)" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  # (a sync's version doesn't have the tags either: the push after it finds nothing new)
+  echo s > V/s && expect 0 wf_v sync V && [ "$(wd_head s)" = s ] && wd_push 0 0 && wd_is "" && rm V/s && wd_push 0 1 || { cat out.txt err.txt; fail "$where, a sync"; return 1; }
+  cp one.img older.img
+  where="it is away"; sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && grep -q "another disk was at .*/V/data when the folder was last synced, and isn't there now" err.txt && n=$(snapids) && wd_push 0 0 && [ "$n" = "$(snapids)" ] || { fail "$where"; return 1; }
+  expect 0 wf_v status V && wd_is "/data:away" && ! grep -q '"kind":"-"' out.txt && echo own > V/own && wd_push 0 1 && wd_is "/data:away" && [ "$(wd_head data/one) $(wd_head data/sub/three) $(wd_head own)" = "1b 3 own" ] && expect 0 wf_v sync V && [ -z "$(ls -A V/data)" ] || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  where="it is away, and its folder too"; rmdir V/data && echo own2 > V/own && wd_push 0 1 && wd_is "/data:away" && [ "$(wd_head data/one) $(wd_head data/sub/three) $(wd_head own)" = "1b 3 own2" ] && mkdir V/data || { fail "$where"; return 1; }
+  # (nothing has changed there since: it is the one of the entry)
+  where="it is back"; wd_on one.img V/data && wd_push 0 - && wd_is "" && rm V/data/sub/three && rmdir V/data/sub && wd_push 0 1 && wd_is "" && [ "$(wd_head data/one) $(wd_head data/sub/three)" = "1b none" ] || { fail "$where"; return 1; }
+  where="others changed files there while it was away"; sudo -n umount V/data && expect 0 $B sync W && echo 1w > "W/${p}data/one" && echo four > "W/${p}data/four" && expect 0 $B push W && expect 0 wf_v sync V && wd_is "/data:away" && [ -z "$(ls -A V/data)" ] || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  echo own3 > V/own && wd_push 0 1 && [ "$(wd_head data/one) $(wd_head data/four)" = "1w four" ] || { fail "$where, a push"; return 1; }
+  # (it comes back with its older file: nothing says whose is the newer one)
+  wd_on one.img V/data && wd_push 1 0 && wd_is "/data:another" && [ "$(jget out.txt refused)" = other-disk ] && grep -q "nothing at all was pushed" err.txt && [ "$(cat V/data/one)" = 1b ] || { cat out.txt err.txt; fail "$where, it is back"; return 1; }
+  if [ -z "$p" ]; then expect 4 wf_v sync V && grep -q "both changed: /data/one" err.txt; else expect 1 wf_v sync V && [ "$(jget out.txt refused)" = other-disk ]; fi && [ "$(cat V/data/one)" = 1b ] && [ "$(wd_head data/one)" = 1w ] || { cat out.txt err.txt; fail "$where, a sync"; return 1; }
+  echo 1w > V/data/one && expect 0 wf_v sync V && [ "$(cat V/data/one V/data/four)" = "$(printf '1w\nfour')" ] && wd_push 0 - && wd_is "" && rm V/data/four && wd_push 0 1 && [ "$(wd_head data/four)" = none ] || { cat out.txt err.txt; ls -R V; fail "$where, all is well again"; return 1; }
+  where="an older state of it"; sudo -n umount V/data && mv one.img one.new && cp older.img one.img && expect 0 $B sync W && echo late > "W/${p}data/late" && rm "W/${p}data/one" && expect 0 $B push W && wd_on one.new V/data && expect 0 wf_v sync V && [ "$(cat V/data/late)" = late ] && [ ! -e V/data/one ] && sudo -n umount V/data && rm one.new && wd_on one.img V/data || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  # (it lacks late, and has one, which was deleted: that comes back)
+  wd_push 0 1 && wd_is "/data:another" && [ "$(wd_head data/late) $(wd_head data/one)" = "late 1b" ] && expect 0 wf_v sync V && [ "$(cat V/data/late)" = late ] && wd_push 0 - && wd_is "" || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  where="another one"; sudo -n umount V/data && wd_make other.img && wd_on other.img V/data && n=$(gen) && wd_push 0 0 && wd_is "/data:another" && [ "$(wd_head data/late)" = late ] && echo new > V/data/new && wd_push 0 1 && [ "$(wd_head data/late) $(wd_head data/new)" = "late new" ] && expect 0 wf_v sync V && [ "$(cat V/data/late V/data/new)" = "$(printf 'late\nnew')" ] && wd_push 0 - && wd_is "" || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  where="there now, and not then"; sudo -n umount V/data && sudo -n umount -l V/data 2> /dev/null; mkdir -p V/plain && echo p > V/plain/p && echo q > V/plain/q && rm other.img && wd_make other.img && wd_push 0 1 && wd_on other.img V/plain && wd_push 0 0 && wd_is "/data:away /plain:new" && [ "$(wd_head plain/p)" = p ] && echo q2 > V/plain/q && wd_push 1 0 && [ "$(jget out.txt refused)" = other-disk ] && rm V/plain/q && expect 0 wf_v sync V && [ "$(cat V/plain/p V/plain/q)" = "$(printf 'p\nq')" ] && wd_push 0 - && wd_is "/data:away" || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+}
+wd_kinds() { # a folder that is bound there, one that is mounted twice, a mounted file, and a disk in the disk
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_kinds_all; local rc=$?; wd_end; return $rc; }
+wd_kinds_all() {
+  local p="" where="a bound folder"; wd_new "" && sudo -n umount V/data && mkdir bound && cp -a A/data/. bound && sudo -n mount --bind bound V/data && expect 0 wf_v sync V && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  wd_push 0 0 && rm bound/two && wd_push 0 1 && wd_is "" && [ "$(wd_head data/two)" = none ] && sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && [ "$(wd_head data/one)" = 1 ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  mkdir elsewhere && echo e > elsewhere/e && sudo -n mount --bind elsewhere V/data && wd_push 0 1 && wd_is "/data:another" && [ "$(wd_head data/one) $(wd_head data/e)" = "1 e" ] && sudo -n umount V/data || { cat out.txt err.txt; fail "$where, another"; return 1; }
+  where="a mounted file"; echo real > file && echo real > A/f && expect 0 $B sync A && : > V/f && sudo -n mount --bind file V/f && sudo -n mount --bind bound V/data && expect 0 wf_v sync V && wd_push 0 - && wd_is "" && echo real2 > file && wd_push 0 1 && [ "$(wd_head f)" = real2 ] && sudo -n umount V/f && wd_push 0 0 && wd_is "/f:away" && [ "$(wd_head f)" = real2 ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="a disk in the disk"; rm V/f; expect 0 $B rm f && mkdir bound/in && wd_make in.img && wd_on in.img V/data/in && echo i > V/data/in/i && expect 0 wf_v sync V && wd_push 0 - && wd_is "" && [ "$(wd_head data/in/i)" = i ] && sudo -n umount V/data/in && wd_push 0 0 && wd_is "/data/in:away" && sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && [ "$(wd_head data/in/i) $(wd_head data/one)" = "i 1" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  sudo -n mount --bind bound V/data && wd_push 0 0 && wd_is "/data/in:away" && wd_on in.img V/data/in && wd_push 0 0 && wd_is "" && rm V/data/in/i && wd_push 0 1 && [ "$(wd_head data/in/i)" = none ] || { cat out.txt err.txt; fail "$where, back"; return 1; }
+  # (what HEAD has there can't stay beside that file)
+  where="a file in the place of the folder that the disk was in"; mkdir -p V/deep/er && wd_make deep.img && wd_on deep.img V/deep/er && echo j > V/deep/er/j && wd_push 0 1 && wd_push 0 - && wd_is "" && sudo -n umount V/deep/er && rm -r V/deep && echo file > V/deep || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  local how; for how in "" --force "--force --delete-from-head=99"; do expect 1 wf_v push V $how && wd_is "/deep/er:away" && [ "$(jget out.txt refused)" = other-disk ] && [ "$(wd_head deep/er/j)" = j ] || { cat out.txt err.txt; fail "$where, push $how"; return 1; }; done
+  expect 4 wf_v sync V && [ "$(wd_head deep/er/j) $(cat V/deep)" = "j file" ] || { cat out.txt err.txt; fail "$where, a sync"; return 1; }
+}
+wd_btrfs() { # a subvolume with another one in it, and a snapshot of it in its place: that has the number, the time and the tag of the first, and data is an empty folder there
+  needhooks && { canmount || return 77; } || return 1; command -v mkfs.btrfs > /dev/null || { echo "($ITEM) skipped: no mkfs.btrfs"; return 77; }
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_btrfs_all; local rc=$?; wd_end; return $rc; }
+wd_btrfs_all() {
+  local p="" where=btrfs; mkdir btr h && chmod 700 h && truncate -s 200M btr.img && mkfs.btrfs -q btr.img && sudo -n mount -o loop,user_subvol_rm_allowed btr.img btr && sudo -n chown "$(id -u):$(id -g)" btr && btrfs -q subvolume create btr/V && btrfs -q subvolume create btr/V/data && ln -s btr/V V || { fail "setting up"; return 1; }
+  mkdir A/data && echo 1 > A/data/one && echo 2 > A/data/two && expect 0 $B push A && expect 0 wf_v pull --to V/ && wd_push 0 - && wd_is "" && rm V/data/two && wd_push 0 1 && wd_is "" && [ "$(wd_head data/two)" = none ] || { cat out.txt err.txt; fail "a subvolume"; return 1; }
+  # (its records are of the folder's own path)
+  btrfs -q subvolume snapshot btr/V btr/S && mv btr/V btr/V.was && mv btr/S btr/V && [ -z "$(ls -A V/data)" ] && [ "$(wf_tag V/)" = "$(wf_tag btr/V.was)" ] && [ "$(stat -c '%i %W' V/)" = "$(stat -c '%i %W' btr/V.was)" ] || { fail "a snapshot: $(wf_tag V/)"; return 1; }
+  wd_push 0 0 && wd_is "/data:away" && [ "$(wd_head data/one)" = 1 ] && expect 0 wf_v sync V/ && [ "$(wd_head data/one)" = 1 ] || { cat out.txt err.txt; fail "a snapshot in its place"; return 1; }
+  # (an older state of the one in it)
+  mv btr/V btr/S && mv btr/V.was btr/V && btrfs -q subvolume snapshot btr/V/data btr/older && echo late > V/data/late && wd_push 0 1 && wd_is "" && btrfs -q subvolume delete btr/V/data > /dev/null && btrfs -q subvolume snapshot btr/older btr/V/data && [ ! -e V/data/late ] && wd_push 0 0 && wd_is "/data:another" && [ "$(wd_head data/late)" = late ] || { cat out.txt err.txt; fail "an older state of the one in it"; return 1; }
+}
+wd_races() { # it goes away while the folder is read, before HEAD moves, and before the folder is recorded
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_races_all "$1"; local rc=$?; wd_end; return $rc; }
+wd_paused() { local at=$1 pid i; shift; rm -f pause.*; wfe=(SBCLOUD_TEST_PAUSE_$at="$PWD/pause"); wf_v push V ${wdo:-} > out.txt 2> err.txt & pid=$!; wfe=(SBCLOUD_TEST_NONE=1)
+  for i in $(seq 300); do [ -e pause.ready ] && break; kill -0 $pid 2> /dev/null || break; sleep 0.1; done; [ -e pause.ready ] || { cat out.txt err.txt; fail "$where: never at $at"; return 1; }
+  "$@" || { touch pause.go; wait $pid; fail "$where: $*"; return 1; }; touch pause.go; wait $pid; }
+wd_races_all() {
+  local p=$1 where rc g k; wd_new "$p" && where=first && wd_push 0 - || { cat out.txt err.txt; fail "setting up"; return 1; }
+  for where in BEFORE_BACKUP AFTER_BACKUP; do
+    rm -f V/own; expect 0 wf_v push V && echo $where > V/own && g=$(gen) && wd_paused $where sudo -n umount -l V/data || { cat out.txt err.txt; fail "$where"; return 1; }
+    [ "$(wd_said)" = "/data:away" ] && grep -q "reading it once more" err.txt && [ "$(gen)" = $((g + 1)) ] && [ "$(wd_head own) $(wd_head data/one)" = "$where 1" ] && wd_on one.img V/data && wd_push 0 0 && wd_is "" || { cat out.txt err.txt; fail "$where: $(wd_head data/one)"; return 1; }
+    rm V/own; expect 0 wf_v push V && sudo -n umount V/data && expect 0 wf_v push V && echo m$where > V/own && g=$(gen) && wd_paused $where wd_on one.img V/data && grep -q "reading it once more" err.txt && [ "$(gen)" = $((g + 1)) ] && [ "$(wd_head own) $(wd_head data/one)" = "m$where 1" ] && wd_push 0 0 && wd_is "" || { cat out.txt err.txt; fail "$where, mounted"; return 1; }
+  done
+  # (what is on the disk doesn't go by the option either)
+  where="--delete-from-head=9"; echo del > V/own; g=$(gen); wdo="--force --delete-from-head=9" wd_paused AFTER_BACKUP sudo -n umount -l V/data; rc=$?
+  [ $rc = 0 ] && [ "$(wd_said)" = "/data:away" ] && grep -q "reading it once more" err.txt && [ "$(gen)" = $((g + 1)) ] && [ "$(wd_head own) $(wd_head data/one) $(wd_head data/two)" = "del 1 2" ] && wd_on one.img V/data && wd_push 0 0 && wd_is "" || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+  # (what was read is published: so is what it has from then on, and the disk isn't the one of the entry, which it was to get)
+  where=BEFORE_HEAD; echo $where > V/own; echo 1c > V/data/one; g=$(gen); wd_paused $where sudo -n umount -l V/data; rc=$?
+  [ $rc = 0 ] && [ "$(gen)" = $((g + 1)) ] && [ "$(wd_head own) $(wd_head data/one)" = "$where 1c" ] && wd_push 0 0 && wd_is "/data:away" && wd_on one.img V/data && wd_push 0 0 && [ "$(wd_head data/one) $(wd_head data/two)" = "1c 2" ] && wd_push 0 0 && wd_is "" || { cat out.txt err.txt; fail "$where"; return 1; }
+  where=HEAD_MOVED; echo $where > V/own; rm V/data/two; g=$(gen); wd_paused $where sudo -n umount -l V/data; rc=$?
+  [ $rc = 0 ] && [ "$(gen)" = $((g + 1)) ] && [ "$(wd_head own) $(wd_head data/one) $(wd_head data/two)" = "$where 1c none" ] && wd_push 0 0 && wd_is "/data:away" && [ "$(wd_head data/one)" = 1c ] && wd_on one.img V/data && wd_push 0 0 && wd_is "" || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="changed twice"; echo more > V/own; g=$(gen); wfe=(SBCLOUD_TEST_DISKS_CHANGED=2); wd_push 1 0 && [ "$(jget out.txt refused)" = disks-changed ] && grep -q "Try again" err.txt || { cat out.txt err.txt; fail "$where"; return 1; }
+  wfe=(SBCLOUD_TEST_DISKS_CHANGED=1); wd_push 0 1 || return 1
+  where="no list of mounts"; echo more2 > V/own; wfe=(SBCLOUD_TEST_FAIL_MOUNTS=2); wd_push 1 0 && grep -q "mountinfo can't be read" err.txt || { cat out.txt err.txt; fail "$where"; return 1; }
+  # (stopped between the note and HEAD, and after HEAD: the disk has the new tag, and is known all the same)
+  for where in tagged "move HEAD" "HEAD moved" record; do echo "$where" > V/own; wfe=("SBCLOUD_TEST_STEP=stop@$where"); wf_v push V > out.txt 2> err.txt; rc=$?; wfe=(SBCLOUD_TEST_NONE=1); [ $rc != 0 ] || { fail "$where: it wasn't stopped"; return 1; }
+    expect 0 wf_v push V && wd_is "" && [ "$(wd_head own)" = "$where" ] && echo g > V/data/gone && wd_push 0 1 && wd_is "" && rm V/data/gone && wd_push 0 1 && [ "$(wd_head data/gone)" = none ] || { cat out.txt err.txt; fail "stopped at $where"; return 1; }; done
+  # (nothing is new, and before that is recorded the whole folder goes away, the disk in it too, and its place is empty: once it is back both are known)
+  where="nothing new, --fail-on-empty"; wd_push 0 0 && g=$(gen) || return 1
+  wfe=("SBCLOUD_TEST_MKDIR_RACE=pushed:$PWD/V"); expect 0 wf_v push V --fail-on-empty; rc=$?; wfe=(SBCLOUD_TEST_NONE=1)
+  [ $rc = 0 ] && [ "$(jget out.txt replaced) $(gen)" = "True $g" ] && rmdir V && mv V.moved V && rm V/own V/data/one && expect 0 wf_v sync V --fail-on-empty && wd_is "" && \
+    [ "$(gen)" = $((g + 1)) ] && [ "$(wd_head own) $(wd_head data/one) $(wd_head x)" = "none none x" ] && [ ! -e V/own ] && [ ! -e V/data/one ] || { cat out.txt err.txt; fail "$where"; return 1; }
+}
+wd_pulls() { # what a person's pull does there; --delete, and push --force
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_pulls_all; local rc=$?; wd_end; return $rc; }
+wd_pulls_all() {
+  local p="" where="away"; wd_new "" && sudo -n umount V/data || { cat out.txt err.txt; fail "setting up"; return 1; }
+  # (the files are the folder's own then; the disk that comes back is another one)
+  expect 0 wf_v pull --to V && wd_is "/data:away" && [ "$(cat V/data/one)" = 1 ] && wd_push 0 - && wd_is "" && rm V/data/two && wd_push 0 1 && [ "$(wd_head data/two)" = none ] && wd_on one.img V/data && wd_push 0 1 && wd_is "/data:new" && [ "$(wd_head data/two)" = 2 ] || { cat out.txt err.txt; ls -R V; fail "a pull with the disk $where"; return 1; }
+  where="another"; wd_push 0 0 && wd_is "" && sudo -n umount V/data && wd_make other.img && wd_on other.img V/data && echo mine > V/data/mine && expect 1 wf_v pull --to V --delete && [ "$(jget out.txt refused)" = other-disk ] && [ "$(cat V/data/mine)" = mine ] && [ ! -e V/data/one ] && expect 0 wf_v pull --to V && [ "$(cat V/data/mine V/data/one)" = "$(printf 'mine\n1')" ] && wd_push 0 1 && wd_is "" && [ "$(wd_head data/mine)" = mine ] || { cat out.txt err.txt; ls -R V; fail "a pull with $where disk"; return 1; }
+  # (the first pull above has put data/one into the folder itself)
+  where="--force"; sudo -n umount V/data && echo f > V/own && expect 0 wf_v push V --force && wd_is "/data:away" && [ -z "$(jget out.txt removes_files)" ] && grep -q "what is missing there stays in HEAD" err.txt && [ "$(wd_head data/mine) $(wd_head data/one) $(wd_head own)" = "mine 1 f" ] \
+    && rm V/own && expect 0 wf_v push V --force --delete-from-head=9 && wd_is "/data:away" && [ "$(wd_head data/mine) $(wd_head data/one) $(wd_head own) $(wd_head x)" = "mine 1 none x" ] && expect 0 $B rm data/mine && expect 0 $B rm data/two && expect 0 wf_v pull --to V && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="--force, a file that differs"; wd_on other.img V/data && echo mine1 > V/data/one && rm V/data/sub/three && wd_push 1 0 && wd_is "/data:new" && [ "$(jget out.txt refused)" = other-disk ] && grep -q "Only if the folder has the right ones: .*push .* --force. pushes those, and what is missing there stays in HEAD" err.txt \
+    && expect 0 wf_v push V --force && wd_is "/data:new" && [ "$(wd_head data/one) $(wd_head data/sub/three)" = "mine1 3" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+}
+wd_no_tags() { # where no tag can be written (read-only; a filesystem without attributes) a disk is known while it stays mounted
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_no_tags_all; local rc=$?; wd_end; return $rc; }
+wd_no_tags_all() {
+  local p="" where="read-only"; wd_new "" && wd_push 0 - && sudo -n umount V/data && wd_on one.img V/data ro && wd_push 0 0 && wd_is "" && echo r > V/own && wd_push 0 1 && wd_is "" && sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && wd_on one.img V/data ro && wd_push 0 0 && wd_is "" && [ "$(wd_head data/one)" = 1 ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="vfat"; sudo -n umount V/data && rm -rf V/data && mkdir V/data && truncate -s 16M fat.img && mkfs.vfat fat.img > /dev/null && wd_on fat.img V/data "uid=$(id -u),gid=$(id -g)" && expect 0 $B rm data && expect 0 wf_v sync V && echo 1 > V/data/one && echo 2 > V/data/two && wd_push 0 1 && wd_is "" && rm V/data/two && wd_push 0 1 && wd_is "" && [ "$(wd_head data/one) $(wd_head data/two)" = "1 none" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && wd_on fat.img V/data "uid=$(id -u),gid=$(id -g)" && wd_push 0 - && [ "$(wd_head data/one)" = 1 ] || { cat out.txt err.txt; fail "$where, mounted again"; return 1; }
+  echo "($ITEM) vfat mounted again: '$(wd_said)'"
+  where="read-only, never with a tag, then an older copy of it"; sudo -n umount V/data && wd_make ro.img && wd_on ro.img V/data && echo k > V/data/one && sudo -n umount V/data && cp ro.img rold.img && wd_on ro.img V/data && echo l > V/data/late && sudo -n umount V/data && wd_on ro.img V/data ro && \
+    expect 0 $B rm data && expect 0 wf_v push V --force && wd_push 0 - && wd_is "" && [ "$(wd_head data/one) $(wd_head data/late)" = "k l" ] && echo r2 > V/own && wd_push 0 1 && wd_is "" && sudo -n umount V/data && wd_on rold.img V/data ro && [ ! -e V/data/late ] && wd_push 0 0 && wd_is "/data:another" && [ "$(wd_head data/late)" = l ] || { cat out.txt err.txt; fail "$where"; return 1; }
+}
+wd_hidden() { # work in the place of a disk that is away, which the disk then hides; and a disk that is given up: what the messages and the README say is done
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1) p rc=0; for p in "" d/; do wd_hidden_all "$p"; rc=$?; wd_end; [ $rc = 0 ] || break; done; return $rc; }
+wd_hidden_all() {
+  local p=$1 where="/$1, an edit in the place of a disk that is away"; wd_new "$p" && wd_push 0 - && sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  echo edited > V/data/one && echo o > V/own && wd_push 1 0 && [ "$(jget out.txt refused)" = other-disk ] && wd_is "/data:away" && grep -q "nothing at all was pushed. Mount it, then push again" err.txt && [ "$(wd_head data/one) $(wd_head own)" = "1 none" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  wd_on one.img V/data && wd_push 0 1 && wd_is "" && [ "$(wd_head data/one) $(wd_head data/two) $(wd_head own)" = "1 2 o" ] && sudo -n umount V/data && rm V/data/one || { cat out.txt err.txt; fail "$where, mounted"; return 1; }
+  where="/$p, a new file there"; echo h > V/data/hidden && wd_push 0 1 && wd_is "/data:away" && [ "$(wd_head data/hidden) $(wd_head data/one)" = "h 1" ] && wd_on one.img V/data && wd_push 0 0 && [ "$(wd_head data/hidden) $(wd_head data/one)" = "h 1" ] && expect 0 wf_v sync V && [ "$(cat V/data/hidden V/data/one)" = "$(printf 'h\n1')" ] && wd_push 0 - && wd_is "" && rm V/data/hidden && wd_push 0 1 && [ "$(wd_head data/hidden)" = none ] || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  where="/$p, a disk that is given up"; sudo -n umount V/data && rm -f V/data/hidden && wd_push 0 0 && wd_is "/data:away" && expect 0 $B rm "${p}data" && expect 3 wf_v push V && expect 0 wf_v sync V && [ "$(wd_head data/one) $(wd_head own)" = "none o" ] && [ "$(cat V/own)" = o ] && echo o2 > V/own && wd_push 0 1 && wd_is "" && [ "$(wd_head data/one) $(wd_head own)" = "none o2" ] || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+}
+wd_copies() { # a copy of the folder is in its place, and the disk is away: push --force counts, and takes out, only what is missing elsewhere
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1) rc; wd_copies_all; rc=$?; wd_end; return $rc; }
+wd_copy() { rm -rf V.own && mv V V.own && cp -a V.own V && rm -rf V.own; }
+wd_has() { [ "$(wd_head data/one) $(wd_head data/two) $(wd_head data/sub/three) $(wd_head x) $(wd_head own)" = "$1" ] || { cat out.txt err.txt; fail "$where: HEAD has $(wd_head data/one) $(wd_head data/two) $(wd_head data/sub/three) $(wd_head x) $(wd_head own), not $1"; return 1; }; }
+wd_copies_all() {
+  local p="" where="a copy that has all else" k; wd_new "" && wd_push 0 - && sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && wd_copy && echo c > V/own || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  expect 0 wf_v push V --force && wd_is "/data:away" && [ -z "$(jget out.txt removes_files)" ] && wd_has "1 2 3 x c" && wd_push 0 0 && wd_is "/data:away" && wd_on one.img V/data && wd_push 0 0 && wd_has "1 2 3 x c" && wd_push 0 0 && wd_is "" || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="a copy that lacks one more"; sudo -n umount V/data && wd_push 0 0 && wd_copy && rm V/x && k=$(headsnap) && expect 1 wf_v push V --force && [ "$(jget out.txt refused)" = deletes-from-head ] && grep -q -- "--delete-from-head=1\b" err.txt && grep -q "V/data, where another disk was or is, isn't counted, and stays" err.txt && [ "$(headsnap)" = "$k" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  expect 0 wf_v push V --force --delete-from-head=1 --plan && [ "$(jget out.txt removes_files)" = 1 ] && [ "$(headsnap)" = "$k" ] && expect 0 wf_v push V --force --delete-from-head=1 && [ "$(jget out.txt removes_files)" = 1 ] && wd_is "/data:away" && wd_has "1 2 3 none c" || { cat out.txt err.txt; fail "$where, with the option"; return 1; }
+  # (others have changed what is on the disk, and the push goes over that: when the disk is back it isn't known, and what it lacks isn't deleted)
+  where="onto others' version"; expect 0 $B sync W && echo 1w > "W/data/late" && expect 0 $B push W && wd_copy && expect 0 wf_v push V --force && wd_is "/data:away" && [ "$(wd_head data/late)" = 1w ] && wd_on one.img V/data && wd_push 0 - && wd_is "/data:another" && [ "$(wd_head data/late)" = 1w ] && expect 0 wf_v sync V && [ "$(cat V/data/late)" = 1w ] && wd_push 0 - && wd_is "" || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  # (made while the disk was there, so with its files in the folder itself: they are the folder's own, and what is deleted there is deleted)
+  where="a copy with the disk's files"; cp -a V V.new && sudo -n umount V/data && rm -rf V && mv V.new V && expect 0 wf_v sync V && wd_is "/data:away" && wd_push 0 - && wd_push 0 - && wd_is "" && rm V/data/late && wd_push 0 1 && [ "$(wd_head data/late)" = none ] && wd_has "1 2 3 none c" && wd_on one.img V/data && wd_push 0 - && wd_is "/data:new" && wd_push 0 - && wd_is "" || { cat out.txt err.txt; ls -R V; fail "$where"; return 1; }
+  # (what is outside the disk's place goes, with the number that was said, and none of the disk's)
+  where="an empty folder"; sudo -n umount V/data && wd_push 0 0 && rm -rf V && mkdir V && expect 1 wf_v push V --force && grep -q -- "--delete-from-head=2\b" err.txt && wd_has "1 2 3 none c" && expect 0 wf_v push V --force --delete-from-head=2 && [ "$(jget out.txt removes_files)" = 2 ] && wd_has "1 2 3 none none" || { cat out.txt err.txt; fail "$where"; return 1; }
+}
+wd_gaps() { # a disk is away while the folder is read, and back before that ends: the list of mounts is as before then, and with an earlier Linux so are all its numbers
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1) rc=0 old; for old in NONE=1 OLD_MOUNT_IDS=1; do wd_gaps_all "$1" $old && { wd_end; wd_gaps_outer "$1" $old; }; rc=$?; wd_end; [ $rc = 0 ] || break; done; return $rc; }
+wd_vacated() { # with --fail-on-empty, the disk away: neither what stays in HEAD for it nor its empty place is taken for something that was read of a folder whose files are away while it is read
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_vacated_all "$1"; local rc=$?; wd_end; return $rc; }
+wd_vacated_all() {
+  local p=$1 c k steps rc where what back bare; bare=x,own; [ -n "$p" ] || bare=$bare,z
+  for c in "push V" "push V --force" "push V --force --delete-from-head=9" "push V --last-save final --disk-wait 20" "sync V"; do for what in all "$bare"; do for back in back none; do
+    [ "$p" != d/ ] || [[ $c != *last-save* ]] || continue
+    where="/$p, $c, away: $what, then $back"; wd_end; wd_new "$p" && wd_push 0 - && sudo -n umount V/data && echo own > V/own || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    k=$(headsnap); if [ $back = back ]; then wf_steps "BEFORE_BACKUP away:$what" "WALKED back" -- $c --fail-on-empty; else wf_steps "BEFORE_BACKUP away:$what" -- $c --fail-on-empty; fi
+    [ $steps -ge 1 ] && [ $rc = 1 ] && [ "$(jget out.txt refused)" = empty-folder ] && [ "$(headsnap)" = "$k" ] || { cat out.txt err.txt; $B ls -r; fail "$where: $steps steps, exit $rc"; return 1; }
+    # (when they are away from the start on it is refused too, and all of it goes up with the next one)
+    if [ $back = none ]; then expect 1 wf_v $c --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] && [ "$(headsnap)" = "$k" ] || { cat out.txt err.txt; fail "$where: once more"; return 1; }; fi
+    [ ! -e gone ] || wf_put back; expect 0 wf_v sync V --fail-on-empty && [ "$(wd_head x) $(wd_head own) $(wd_head data/one) $(wd_head data/two)" = "x own 1 2" ] || { cat out.txt err.txt; $B ls -r; fail "$where: the next sync"; return 1; }
+  done; done; done
+  # (a place that is deeper: nor do the folders above it count)
+  where="/$p, a deeper place"; wd_end; rm -f other.img; wd_make other.img && wd_new "$p" && mkdir -p V/deep/in && wd_on other.img V/deep/in && echo f > V/deep/in/f && wd_push 0 - && sudo -n umount V/deep/in V/data && echo own > V/own || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  k=$(headsnap); wf_steps "BEFORE_BACKUP away:$bare" "WALKED back" -- push V --fail-on-empty; [ $rc = 1 ] && [ "$(jget out.txt refused)" = empty-folder ] && [ "$(headsnap)" = "$k" ] || { cat out.txt err.txt; $B ls -r; fail "$where: exit $rc"; return 1; }
+  # (any other empty folder is something, as ever)
+  where="/$p, an empty folder of its own"; mkdir V/e; wf_steps "BEFORE_BACKUP away:$bare" "WALKED back" -- push V --fail-on-empty; [ $rc = 0 ] && [ "$(wd_head x) $(wd_head data/one) $(wd_head deep/in/f)" = "none 1 f" ] || { cat out.txt err.txt; $B ls -r; fail "$where: exit $rc"; return 1; }
+}
+wd_late() { # a disk comes back, or another one comes, after a sync has compared the folder and before its pull changes it: nobody has looked at what is on that one
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_make other.img && sudo -n mount -o loop other.img mnt && wd_own mnt && sudo -n umount mnt && if [ -n "${2-}" ]; then wd_late_merge; else wd_late_all "$1"; fi; local rc=$?; wd_end; return $rc; }
+wd_then() { # wd_then "ENV=..." WHAT COMMAND...: the command; WHAT at the pause, whose setting is the last one of ENV
+  local at=$1 what=$2 pid; shift 2; rm -f late.*; wfe=($at="$PWD/late"); wf_v "$@" > out.txt 2> err.txt & pid=$!; wfe=(SBCLOUD_TEST_NONE=1)
+  waitpause "$PWD/late" $pid && $what || { touch late.go; wait $pid; cat out.txt err.txt; fail "$where: never there, or $what"; return 99; }; touch late.go; wait $pid; }
+wd_mine() { [ "$(cat V/$1/one V/$1/mine 2>&1 | tr '\n' ' ')" = "1own mine " ] && [ "$(stat -c '%a %Y' V/$1/one)" = "600 1500000000" ] || { ls -lR V; cat out.txt err.txt; fail "$where: what was never pushed isn't there as it was"; return 1; }; }
+wd_other() { wd_on other.img V/data; }
+wd_more() { wd_on other.img V/more; }
+wd_own() { echo 1own > $1/one && echo mine > $1/mine && chmod 600 $1/one && touch -d @1500000000 $1/one; }
+wd_late_new() { # with work on the disk that was never pushed; the disk is away, and HEAD has moved: a sync has only to pull
+  wd_end; wd_new "$1" && echo a > V/a && mkdir V/more && echo n > V/more/one && wd_push 0 - && expect 0 $B sync W && { [ -n "${wdl_clean-}" ] || wd_own V/data; } && { [ -n "${wdl_stay-}" ] || sudo -n umount V/data; } \
+    && echo x2 > W/$1x && echo n2 > W/$1more/one && expect 0 $B push W || { cat out.txt err.txt; fail "$where: setting up"; return 1; }; }
+wd_rec() { python3 -I - h/.sb-cloud/"$SBCLOUD_NAME".json "$PWD/V" <<'P'
+import json, sys
+print(json.dumps(json.load(open(sys.argv[1])).get(sys.argv[2]), sort_keys=True))
+P
+}
+wd_late_at="SBCLOUD_TEST_PAUSE_COMPARING SBCLOUD_TEST_PAUSE_COMPARED SBCLOUD_TEST_PAUSE_BEFORE_LOCK SBCLOUD_TEST_PAUSE_HELD SBCLOUD_TEST_PAUSE_LOOKED SBCLOUD_TEST_HOOK=in-trust:a,SBCLOUD_TEST_HOOK_PAUSE SBCLOUD_TEST_PAUSE_PLANNED SBCLOUD_TEST_PAUSE_FIRST_WRITE"
+wd_late_all() {
+  local p=$1 of=${1%/} where rc g at which rec
+  for at in $wd_late_at; do for which in back other; do
+    # (looked at once more, with the disk that is there now: a whole folder is merged, and stops where a file of another disk differs; one of a path has changes on both sides then, and
+    #  nothing is done. Once it writes, nothing in the disk's place is written or given a mode or a time, and it isn't recorded)
+    where="/$p, a sync, ${at##*TEST_}, $which"; wd_late_new "$p" && g=$(gen) && rec=$(wd_rec) || return 1; wd_then "${at/,/ }" wd_$which sync V; rc=$?
+    wd_mine data && case ${at##*_}$which$p in
+      WRITE*) [ $rc = 1 ] && grep -q "isn't recorded as synced\|destination changed while" err.txt && [ "$(gen)" = "$g" ] ;;
+      *back) [ $rc = 0 ] && grep -q "reading it once more" err.txt && [ "$(cat V/x) $(wd_head x) $(wd_head data/one) $(wd_head data/mine) $(wd_head data/two)" = "x2 x2 1own mine 2" ] && wd_push 0 - && wd_is "" ;;
+      *) [ $rc = 4 ] && grep -q "reading it once more" err.txt && [ "$(gen) $(cat V/x)" = "$g x" ] && [ "$(wd_rec)" = "$rec" ] ;;
+    esac || { cat out.txt err.txt; wd_rec; echo "$rec"; fail "$where: exit $rc"; return 1; }
+    # (the same command again)
+    if [ "${at##*_}$which$p" = WRITEback ]; then expect 0 wf_v sync V && wd_mine data && [ "$(cat V/x) $(wd_head data/one) $(wd_head data/mine)" = "x2 1own mine" ] || { cat out.txt err.txt; fail "$where: the next sync"; return 1; }; fi
+  done; done
+  # (a person's pull stops, with the folder's record as it was)
+  for at in $wd_late_at; do [[ $at != *_COMPAR* ]] || continue
+    where="/$p, a person's pull, ${at##*TEST_}"; wd_late_new "$p" && rec=$(wd_rec) || return 1; wd_then "${at/,/ }" wd_back pull $of --to V --delete; rc=$?
+    case ${at##*_} in
+      # (the disk is there before the pull looks for one: then it does what it was asked to)
+      LOCK) [ $rc = 0 ] ;;
+      WRITE) [ $rc = 1 ] && [ "$(cat V/data/mine)" = mine ] ;;
+      *) wd_mine data && [ $rc = 1 ] && [ "$(jget out.txt refused)" = disks-changed ] && [ "$(cat V/x) $(wd_head data/one)" = "x 1" ] && [ "$(wd_rec)" = "$rec" ] ;;
+    esac || { ls -lR V; cat out.txt err.txt; wd_rec; echo "$rec"; fail "$where: exit $rc"; return 1; }
+  done
+  # (a disk where the folder itself had files, with its known one there all the time)
+  where="/$p, a new disk"; wdl_stay=1 wdl_clean=1 wd_late_new "$p" && g=$(gen) || return 1
+  wd_then SBCLOUD_TEST_PAUSE_COMPARED wd_more sync V; rc=$?; wd_mine more && [ $rc = 4 ] && [ "$(gen) $(cat V/x)" = "$g x" ] || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+}
+wd_late_merge() { # the same with a change in the folder itself, so that it is merged: the pull of a merge
+  local p="" at which where rc g
+  for at in $wd_late_at; do [[ $at != *_LOCK && $at != *_HELD && $at != *_LOOKED ]] || continue; for which in back other; do
+    where="a merge, ${at##*TEST_}, $which"; wd_late_new "" && echo own > V/own && g=$(gen) || return 1; wd_then "${at/,/ }" wd_$which sync V; rc=$?
+    wd_mine data && case ${at##*_}$which in
+      # (before anything is committed)
+      COMPARINGback) [ $rc = 0 ] ;;
+      COMPARINGother) [ $rc = 4 ] && [ "$(gen) $(cat V/x)" = "$g x" ] ;;
+      WRITE*) [ $rc != 0 ] && [ "$(wd_head own) $(wd_head x) $(wd_head data/one)" = "own x2 1" ] ;;
+      *) [ $rc = 4 ] && [ "$(cat V/x) $(wd_head own) $(wd_head x) $(wd_head data/one)" = "x own x2 1" ] && grep -q "changed while it was merged, so nothing in it was overwritten" err.txt ;;
+    esac || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+    [ $which = back ] || continue
+    # (what HEAD got isn't known to be on that disk: where a file differs a sync stops, and the folder's own stays)
+    if [ "${at##*_}" = COMPARING ]; then expect 0 wf_v sync V && wd_mine data && [ "$(cat V/x) $(wd_head own) $(wd_head data/one) $(wd_head data/mine)" = "x2 own 1own mine" ]
+      else expect 4 wf_v sync V && wd_mine data && [ "$(wd_head data/one)" = 1 ] && expect 0 wf_v push V --keep-both && [ "$(cat V/x) $(wd_head own) $(cat V/data/mine) $(wd_head data/mine)" = "x2 own mine mine" ] && grep -qx 1 V/data/one && grep -qx 1own V/data/one.conflict-*; fi \
+      || { ls -lR V; cat out.txt err.txt; fail "$where: the next sync"; return 1; }
+  done; done
+  where="a merge, the disk goes while it is written"; wdl_stay=1 wd_late_new "" && echo 2w > W/data/two && expect 0 $B push W && echo own > V/own || return 1; wd_then SBCLOUD_TEST_PAUSE_FIRST_WRITE wd_gone sync V; rc=$?
+  [ $rc != 0 ] || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }; wd_back; expect 0 wf_v sync V && wd_mine data && [ "$(cat V/data/two) $(wd_head data/two) $(wd_head data/one) $(wd_head own)" = "2w 2w 1own own" ] || { cat out.txt err.txt; fail "$where: the next sync"; return 1; }
+}
+wd_marked() { # a marked folder (its disk didn't say that it has the files) isn't recorded any more, and its pushes move HEAD: which disks it had for that version is in the mark, not in its record
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_marked_all "$1"; local rc=$?; wd_end; return $rc; }
+wd_mark() { echo $1 > V/own && SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 wf_v push V && [ "$(jget out.txt error)" = not-on-disk ] && expect 0 wf_v push V && [ "$(wd_head own)" = $1 ]; } # (that one is pushed by its mark)
+wd_marked_all() {
+  local p=$1 where; wd_end; rm -f other.img; wd_make other.img || return 1
+  where="/$p, a new disk"; wd_new "$p" && wd_push 0 - && wd_mark m1 && mkdir V/more && wd_on other.img V/more && echo f > V/more/f && wd_push 0 1 && wd_is "/more:new" && [ "$(wd_head more/f)" = f ] || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  sudo -n umount V/more && echo m2 > V/own && wd_push 0 1 && wd_is "/more:away" && [ "$(wd_head more/f) $(wd_head own) $(wd_head data/one)" = "f m2 1" ] || { cat out.txt err.txt; fail "$where: gone"; return 1; }
+  # (when it is back, it isn't known to have what HEAD has there)
+  wd_on other.img V/more && rm V/more/f && echo m3 > V/own && wd_push 0 1 && wd_is "/more:another" && [ "$(wd_head more/f) $(wd_head own)" = "f m3" ] || { cat out.txt err.txt; fail "$where: back"; return 1; }
+  # (while it stays mounted what changes on it counts, as ever)
+  echo f > V/more/f && wd_push 0 - && wd_is "/more:another" && echo f2 > V/more/f && echo g > V/more/g && wd_push 0 1 && wd_is "" && rm V/more/g && wd_push 0 1 && [ "$(wd_head more/f) $(wd_head more/g)" = "f2 none" ] || { cat out.txt err.txt; fail "$where: mounted all the time"; return 1; }
+  sudo -n umount V/more
+  where="/$p, somebody else's file"; wd_end; wd_new "$p" && wd_push 0 - && wd_mark m1 && sudo -n umount V/data && expect 0 $B sync W && echo new > W/$1data/new && expect 0 $B push W || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  expect 0 wf_v push V --force --delete-from-head=9 && wd_is "/data:away" && [ "$(wd_head data/new) $(wd_head data/one)" = "new 1" ] || { cat out.txt err.txt; fail "$where: --force"; return 1; }
+  wd_back && echo m2 > V/own && wd_push 0 1 && wd_is "/data:another" && [ "$(wd_head data/new) $(wd_head data/one) $(wd_head own)" = "new 1 m2" ] || { cat out.txt err.txt; fail "$where: back"; return 1; }
+}
+wd_whose() { # what a disk has all of is said of one version: in a mark it isn't taken for another one that the mark can stand for
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_whose_all "$1"; local rc=$?; wd_end; return $rc; }
+wd_files() { [ "$(wd_head data/one) $(wd_head data/two) $(wd_head data/sub/three)" = "1 2 3" ] || { cat out.txt err.txt; fail "$where: HEAD has data/one: $(wd_head data/one), two: $(wd_head data/two), sub/three: $(wd_head data/sub/three)"; return 1; }; }
+wd_whose_all() {
+  local p=$1 by then where
+  for by in merge push force pull "only pulls"; do for then in push sync; do where="/$p, marked by $by, then $then"; wd_end; rm -f other.img
+    # (a new disk without HEAD's files is in the place of the one that had them: --force keeps them in HEAD)
+    wd_new "$p" && wd_push 0 - && wd_make other.img && sudo -n umount V/data && wd_on other.img V/data && echo own > V/data/own && expect 0 wf_v push V --force && wd_files && [ "$(wd_head data/own)" = own ] || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    case $by in pull | only*) expect 0 $B sync W && echo w > W/${p}w && expect 0 $B push W || { fail "$where: setting up"; return 1; } ;; *) echo n > V/n ;; esac
+    case $by in merge | only*) by=sync ;; force) by="push --force" ;; pull) by="pull ${p%/} --to" ;; esac
+    SBCLOUD_TEST_FAIL_SYNCFS=5 wf_v ${by%% --force} V $([[ $by != *--force ]] || echo --force) > out.txt 2> err.txt; [ $? = 1 ] && [ "$(jget out.txt error)" = not-on-disk ] && wd_files || { cat out.txt err.txt; fail "$where: not marked"; return 1; }
+    echo m > V/m; wf_v $then V > out.txt 2> err.txt; wd_files || return 1
+    echo m2 > V/m; expect 0 wf_v push V && [ "$(wd_head m) $(wd_head data/own)" = "m2 own" ] && wd_files || { cat out.txt err.txt; fail "$where: and a push"; return 1; }
+  done; done
+  # (somebody takes a file out of HEAD, the marked folder pushes over that with --force, and somebody puts it back: a path's folder goes by any version that has the same there)
+  where="/$p, HEAD goes back"; wd_end; wd_new "$p" && wd_push 0 - && expect 0 wf_v push V && rm -rf back && expect 0 $B pull --to back && rm W/${p}data/one && expect 0 $B sync W && [ "$(wd_head data/one)" = none ] && \
+    cp -a V/data keep && rm keep/one && sudo -n umount V/data && rm -f other.img && wd_make other.img && wd_on other.img V/data && cp -a keep/. V/data/ && rm -rf keep && { SBCLOUD_TEST_FAIL_SYNCFS=5 wf_v push V --force > out.txt 2> err.txt; [ "$(jget out.txt error)" = not-on-disk ]; } || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  expect 0 $B push back --force --delete-from-head=9 && wd_files && { wf_v push V > out.txt 2> err.txt; wd_files; } || return 1
+}
+wd_older() { # an older copy of the disk is in its place, and a sync that merges is stopped where the disk has its new tag, and HEAD may not have moved: it isn't the entry's disk with that
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wd_older_all "$1"; local rc=$?; wd_end; return $rc; }
+wd_older_all() {
+  local p=$1 at by then where rc
+  for by in sync "push --force"; do for at in tagged "move HEAD" "HEAD moved"; do for then in push sync; do where="/$p, $by stopped at $at, then $then"; wd_end; rm -f old.img
+    wd_new "$p" && wd_push 0 - && sudo -n umount V/data && cp one.img old.img && wd_on one.img V/data && echo f > V/data/f && wd_push 0 1 && sudo -n umount V/data && wd_on old.img V/data && [ ! -e V/data/f ] && echo own > V/own || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wfe=("SBCLOUD_TEST_STEP=stop@$at"); wf_v ${by% *} V $([ "$by" = sync ] || echo --force) > out.txt 2> err.txt; rc=$?; wfe=(SBCLOUD_TEST_NONE=1); [ $rc != 0 ] && [ "$(wd_head data/f)" = f ] || { cat out.txt err.txt; fail "$where: exit $rc, and HEAD has data/f: $(wd_head data/f)"; return 1; }
+    # (once HEAD has the merge, whose files the folder doesn't have yet, a push is stale)
+    wf_v $then V > out.txt 2> err.txt; rc=$?; { [ $rc = 0 ] || [ "$rc $at $then" = "3 HEAD moved push" ]; } && [ "$(wd_head data/f) $(wd_head own)" = "f own" ] && expect 0 wf_v sync V && [ "$(wd_head data/f) $(cat V/data/f)" = "f f" ] && wd_files || { cat out.txt err.txt; fail "$where: HEAD has data/f: $(wd_head data/f), own: $(wd_head own)"; return 1; }
+  done; done; done
+  # (the copy lacks only what HEAD had lost by then, so the push with --force finds all of HEAD on it; and somebody puts that file back)
+  for at in tagged "move HEAD"; do where="/$p, push --force of what HEAD has, stopped at $at"; wd_end; rm -f old.img
+    wd_new "$p" && wd_push 0 - && echo f > V/data/f && wd_push 0 1 && sudo -n umount V/data && cp one.img old.img && wd_on one.img V/data && echo g > V/data/g && wd_push 0 1 && expect 0 $B sync W && rm W/${p}data/g && expect 0 $B push W && \
+      sudo -n umount V/data && wd_on old.img V/data && [ -e V/data/f ] && [ ! -e V/data/g ] && echo own > V/own || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wfe=("SBCLOUD_TEST_STEP=stop@$at"); wf_v push V --force > out.txt 2> err.txt; rc=$?; wfe=(SBCLOUD_TEST_NONE=1); [ $rc != 0 ] && [ "$(wd_head data/f) $(wd_head data/g) $(wd_head own)" = "f none none" ] || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+    echo g > W/${p}data/g && expect 0 $B push W && wf_v sync V > out.txt 2> err.txt; [ "$(wd_head data/f) $(wd_head data/g)" = "f g" ] || { cat out.txt err.txt; fail "$where: HEAD has data/f: $(wd_head data/f), data/g, which was put back: $(wd_head data/g)"; return 1; }
+  done
+}
+wd_until() { local i; for i in $(seq 300); do [ -e "$1" ] && return 0; kill -0 $2 2> /dev/null || return 1; sleep 0.1; done; return 1; }
+# wd_gap AFTER GO BACK COMMAND...: the command; GO just before it stores what it reads, BACK when that is read (at the pause AFTER)
+wd_gap() { local at=$1 go=$2 back=$3 pid rc; shift 3; rm -f gap?.*; wfe=(SBCLOUD_TEST_PAUSE_BEFORE_BACKUP="$PWD/gap1" SBCLOUD_TEST_PAUSE_$at="$PWD/gap2" SBCLOUD_TEST_$old); wf_v "$@" > out.txt 2> err.txt & pid=$!; wfe=(SBCLOUD_TEST_$old)
+  local n; for n in $(seq ${gaps:-1}); do
+    wd_until gap1.ready $pid && rm -f gap2.* && $go || { touch gap1.go gap2.go; wait $pid; cat out.txt err.txt; fail "$where: not before its reading $n, or $go"; return 99; }; touch gap1.go
+    wd_until gap2.ready $pid && { [ $n = ${gaps:-1} ] || rm -f gap1.*; } && $back || { touch gap1.go gap2.go; wait $pid; cat out.txt err.txt; fail "$where: not after its reading $n, or $back"; return 99; }; touch gap2.go
+  done; wait $pid; rc=$?; return $rc; }
+wd_gone() { sudo -n umount -l V/data; }
+wd_back() { wd_on one.img V/data; }
+wd_gaps_all() {
+  local p=$1 old=$2 where rc g; wfe=(SBCLOUD_TEST_$old); where="/$p, $old"; wd_new "$p" && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  # (nothing was published of the first reading: the folder is read once more, with the disk)
+  where="/$p, $old, a push"; echo push > V/own; g=$(gen); wd_gap AFTER_BACKUP wd_gone wd_back push V; rc=$?
+  [ $rc = 0 ] && grep -q "reading it once more" err.txt && [ "$(gen)" = $((g + 1)) ] && wd_has "1 2 3 x push" && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+  where="/$p, $old, a sync"; echo sync > V/own; g=$(gen); wd_gap AFTER_BACKUP wd_gone wd_back sync V; rc=$?
+  [ $rc = 0 ] && grep -q "reading it once more" err.txt && [ "$(gen)" = $((g + 1)) ] && wd_has "1 2 3 x sync" && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+  if [ -z "$p" ]; then
+    where="$old, a sync that merges"; expect 0 $B sync W && echo theirs > W/theirs && expect 0 $B push W && echo merge > V/own && g=$(gen) || { fail "$where: setting up"; return 1; }
+    wd_gap MERGE_READ wd_gone wd_back sync V; rc=$?
+    [ $rc = 0 ] && grep -q "reading it once more" err.txt && [ "$(gen)" = $((g + 1)) ] && wd_has "1 2 3 x merge" && [ "$(wd_head theirs) $(cat V/theirs V/data/one V/data/sub/three | tr '\n' ' ')" = "theirs theirs 1 3 " ] && wd_push 0 - && wd_is "" || { cat out.txt err.txt; ls -R V; fail "$where: exit $rc"; return 1; }
+  fi
+  # (again at the second reading: refused, and HEAD is as it was)
+  local what; for what in push sync; do where="/$p, $old, a $what, twice"; rm V/own; echo twice > V/twice; g=$(headsnap); gaps=2 wd_gap AFTER_BACKUP wd_gone wd_back $what V; rc=$?
+    [ $rc = 1 ] && [ "$(jget out.txt refused)" = disks-changed ] && [ "$(headsnap)" = "$g" ] && [ "$(cat V/data/one V/data/two V/data/sub/three | tr '\n' ' ')" = "1 2 3 " ] || { cat out.txt err.txt; fail "$where: exit $rc"; return 1; }
+    echo again > V/own; done
+  # (while it is read, `umount` says that it is busy)
+  where="/$p, $old, umount"; echo busy > V/own; wd_gap AFTER_BACKUP wd_busy true push V && ! grep -q "reading it once more" err.txt && wd_has "1 2 3 x busy" && sudo -n umount V/data && wd_on one.img V/data && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where"; return 1; }
+}
+# the folder is on a disk of its own, and that one goes away with the disk in it: what was read of the folder that is held has no disk in it then, and its path has it again
+wd_gone_both() { sudo -n umount -l V; }
+wd_back_both() { wd_on outer.img V && wd_on one.img V/data; }
+wd_gaps_outer() {
+  local p=$1 old=$2 where="/$1, $2, both disks" rc g what; wfe=(SBCLOUD_TEST_$old); wd_new "$p" && sudo -n umount V/data && rm -rf V outer.img && mkdir V && wd_make outer.img && wd_on outer.img V && mkdir V/data && wd_on one.img V/data && expect 0 wf_v pull $([ -z "$p" ] || echo ${p%/}) --to V && wd_push 0 - && wd_is "" || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  for what in push sync; do echo $what > V/own; g=$(headsnap); wd_gap AFTER_BACKUP wd_gone_both wd_back_both $what V; rc=$?
+    { { [ $rc = 0 ] && [ "$(wd_head own)" = $what ]; } || { [ $rc = 1 ] && [ "$(headsnap)" = "$g" ]; }; } && [ "$(wd_head data/one) $(wd_head data/two) $(wd_head data/sub/three) $(wd_head x)" = "1 2 3 x" ] || { cat out.txt err.txt; fail "$where, a $what: exit $rc, HEAD has $(wd_head own) $(wd_head data/one) $(wd_head data/two) $(wd_head data/sub/three) $(wd_head x)"; return 1; }
+    echo "($ITEM) $where, a $what: exit $rc, $(jget out.txt refused)"
+    expect 0 wf_v $what V && [ "$(wd_head own) $(wd_head data/one) $(wd_head data/two)" = "$what 1 2" ] && [ "$(cat V/data/one)" = 1 ] || { cat out.txt err.txt; fail "$where, a $what after it"; return 1; }; done
+}
+wd_busy() { ! sudo -n umount V/data 2> /dev/null; }
+wd_new_ids() { # a disk that has another id at each mount, and no tag: a filesystem in user space, one whose UUID is changed, and one that does not keep when a folder was made. It is known while it stays mounted; after a new mount what
+               # is missing there isn't deleted, until a push or a sync has found all of HEAD's files on it
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1) how rc=0 part=0
+  for how in fuse uuid small; do
+    if [ $how = fuse ] && ! command -v bindfs > /dev/null; then echo "($ITEM) a part skipped: no bindfs"; part=78; continue; fi
+    wd_ids_all $how; rc=$?; wd_end; [ $rc = 0 ] || return $rc; done; return $part; }
+wd_ids_on() { if [ $1 = fuse ]; then bindfs --no-allow-other --xattr-ro real V/data; else tune2fs -T now one.img > /dev/null 2>&1; tune2fs -U random one.img > /dev/null 2>&1 && wd_on one.img V/data; fi; } # (tune2fs wants it checked since it was last mounted)
+wd_ids_make() { if [ $1 = fuse ]; then mkdir real && cp -a A/data/. real; elif [ $1 = small ]; then rm one.img && wdmk="-I 128" wd_make one.img && wd_on one.img V/data && [ "$(stat -c %W V/data)" = 0 ] && cp -a A/data/. V/data && sudo -n umount V/data; else # (nobody but the owner of a folder with that mode may give it an attribute)
+  rm one.img && wd_make one.img && wd_on one.img V/data && cp -a A/data/. V/data && sudo -n chown 0:0 V/data && sudo -n chmod 1777 V/data && sudo -n umount V/data; fi; }
+wd_ids_all() {
+  local p="" how=$1 where="$1"; rm -rf real; wd_new "" && sudo -n umount V/data && wd_ids_make $how && wd_ids_on $how && wd_push 0 - && wd_push 0 - && wd_push 0 0 && wd_is "" && [ -z "$(wf_tag V/data 2> /dev/null)" ] || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+  rm V/data/two && wd_push 0 1 && wd_is "" && [ "$(wd_head data/two)" = none ] || { cat out.txt err.txt; fail "$where: a file deleted while it stays mounted"; return 1; }
+  sudo -n umount V/data && wd_push 0 0 && wd_is "/data:away" && wd_ids_on $how && rm V/data/sub/three && wd_push 0 - && wd_is "/data:another" && [ "$(wd_head data/one) $(wd_head data/sub/three)" = "1 3" ] || { cat out.txt err.txt; fail "$where: mounted again, a file is missing"; return 1; }
+  expect 0 wf_v sync V && [ "$(cat V/data/sub/three)" = 3 ] && wd_push 0 - && wd_is "" && rm V/data/sub/three && wd_push 0 1 && wd_is "" && [ "$(wd_head data/one) $(wd_head data/sub/three)" = "1 none" ] || { cat out.txt err.txt; ls -R V; fail "$where: known again"; return 1; }
+}
 itemwf1() { wf_all ""; }
 itemwf2() { wf_all d/; }
 itemwf3() { wf_tags; }
@@ -11815,7 +12192,7 @@ P
 }
 wd_end() { local m; for m in $(awk -v at="$PWD/" 'index($5, at) == 1 {print $5}' /proc/self/mountinfo | sort -r); do sudo -n umount -l "$m"; done; }
 wd_make() { # an ext4 of its own in the file $1, which belongs to this user, without lost+found
-  truncate -s 16M "$1" && mkfs.ext4 -q -F -m 0 -E root_owner="$(id -u):$(id -g)" "$1" && mkdir -p mnt && sudo -n mount -o loop "$1" mnt && sudo -n rmdir mnt/lost+found && sudo -n umount mnt; }
+  truncate -s 16M "$1" && mkfs.ext4 -q -F -m 0 ${wdmk:-} -E root_owner="$(id -u):$(id -g)" "$1" 2> /dev/null && mkdir -p mnt && sudo -n mount -o loop "$1" mnt && sudo -n rmdir mnt/lost+found && sudo -n umount mnt; }
 wd_on() { sudo -n mount -o "loop${3:+,$3}" "$1" "$2"; }
 wf_head() { $B cat "$1" 2> /dev/null || echo none; } # what HEAD has at $1
 itemwf15() { # an older copy of the folder is at its place (its disk was put back), and a sync or a push --force of that is stopped where the copy has its new tag, and HEAD may not have moved: it isn't the entry's folder with that
@@ -11879,7 +12256,7 @@ wf_copies_all() {
     # (somebody has looked: from then on it is this one)
     expect 0 wf_v push V --force --delete-from-head=9 && echo n3 > V/n && expect 0 wf_v push V && [ "$(wf_h f) $(wf_h n)" = "f n3" ] || { cat out.txt err.txt; fail "$where: --force"; return 1; }
   done
-  [ -z "$p" ] || wf_path || return 1
+  [ -z "$p" ] || { wf_path && wf_untold && wf_whole; } || return 1
   wf_anew ext4 && wf_anew "ext4 -I 128" && wf_anew xfs && wf_anew "xfs -m crc=0" || return 1
   where="/$p, the same disk, mounted anew"; wf_disk && wf_marks push && wf_swap one.img && g=$(gen) && expect 0 wf_v status V && [ "$(jget out.txt not_on_disk.restarted_since_mark)" = True ] && env HOME="$PWD/h" $SBH status V > err.txt && grep -q "mounted anew" err.txt && wf_stops push V && grep -q "mounted anew" err.txt && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$where"; return 1; }
   where="/$p, a mark that an earlier sb-cloud wrote"; wf_disk && wf_marks push && python3 -I - h/.sb-cloud/*.not-on-disk <<'P' && g=$(gen) && wf_stops push V && if [ -z "$p" ]; then grep -q "with --force" err.txt && expect 0 wf_v push V --force && echo n4 > V/n && expect 0 wf_v push V && [ "$(wf_h n)" = n4 ]; else ! grep -q "with --force" err.txt && expect 1 wf_v push V --force && [ "$(gen)" = "$g" ]; fi || { cat out.txt err.txt; fail "$where"; return 1; }
@@ -11893,22 +12270,60 @@ P
   fi
   [ -z "$left" ] || return 78
 }
-wf_path() { # a path's folder that its first pull marked, and whose entry is gone: an older copy in its place is still one of a path
-  local then g; for then in "push V" "push V --force --delete-from-head=99"; do where="/$p, marked by its first pull, its entry gone, an older copy, $then"; wd_end; rm -rf A V h one.img old.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n
+wf_path() { # a path's folder that its first pull marked, and whose entry is gone, or is one of the whole volume: an older copy in its place is still one of a path
+  local then g entry; for entry in gone whole; do for then in "push V" "push V --force --delete-from-head=99"; do where="/$p, marked by its first pull, its entry $entry, an older copy, $then"; wd_end; rm -rf A V h one.img old.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n
     mkdir -p A/$p V h; chmod 700 h; echo 1 > A/${p}one; echo z > A/z; wd_make one.img && cp one.img old.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && wfe=(SBCLOUD_TEST_FAIL_SYNCFS=5) && wf_stops pull ${p%/} --to V && [ -n "$(wf_marked)" ] && \
-      echo '{}' > h/.sb-cloud/"$SBCLOUD_NAME".json && wf_swap old.img && [ ! -e V/one ] && echo own > V/own && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+      if [ $entry = gone ]; then echo '{}' > h/.sb-cloud/"$SBCLOUD_NAME".json; else wf_state V 'del e["prefix"]; e["base"] = "0" * 64'; fi && wf_swap old.img && [ ! -e V/one ] && echo own > V/own && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
     wfe=(SBCLOUD_TEST_NONE=1); expect 1 wf_v $then && [ "$(gen) $(wf_h one) $(wf_head z)" = "$g 1 z" ] || { cat out.txt err.txt; fail "$where: HEAD has one: $(wf_h one), z: $(wf_head z)"; return 1; }
+  done; done
+}
+wf_untold() { # a path's folder that no mark tells of either, and whose entry is gone, or all of the state file: its own tag says that it is one of a path
+  local fs gone place c g wdmk; for fs in "" "-I 128"; do for gone in entry file; do for place in same copy; do where="/$p, on ext4 $fs, its $gone gone, no mark, the $place one"; wd_end; rm -rf A V V2 h one.img old.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n
+    mkdir -p A/$p V h; chmod 700 h; echo 1 > A/${p}one; echo z > A/z; wfe=(SBCLOUD_TEST_NONE=1); wdmk=$fs; wd_make one.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && expect 0 wf_v pull ${p%/} --to V && [ -n "$(wf_tag V)" ] && [ -z "$(wf_marked)" ] || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    # (what one without a time of making says, with its entry: see `wf_anew`)
+    echo e > V/e; if [ -z "$fs" ]; then expect 0 wf_v push V; else expect 1 wf_v push V && [ "$(wf_h e)" = none ]; fi && sudo -n umount V && cp one.img old.img && wd_on $([ $place = same ] && echo one.img || echo old.img) V && \
+      if [ $gone = entry ]; then echo '{}' > h/.sb-cloud/"$SBCLOUD_NAME".json; else rm h/.sb-cloud/"$SBCLOUD_NAME".json; fi && [ -z "$(wf_marked)" ] && echo own > V/own && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    for c in "push V --force --delete-from-head=99" "push V --force" "push V" "sync V" "status V"; do expect 1 wf_v $c && grep -q "a folder of only a sub-path of the volume" err.txt && [ "$(gen) $(wf_h one) $(wf_head z) $(wf_head own)" = "$g 1 z none" ] || { cat out.txt err.txt; fail "$where: $c: HEAD has one: $(wf_h one), z: $(wf_head z)"; return 1; }; done
+  done; done; done
+  # (the ways on; and to another volume it is a folder like any)
+  wdmk=; where="/$p, its entry gone: pulled again"; expect 0 wf_v pull ${p%/} --to V2 && echo e2 > V2/e2 && expect 0 wf_v push V2 && [ "$(wf_h e2) $(wf_head z)" = "e2 z" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="/$p, its entry gone: made one of the whole volume"; rm h/.sb-cloud/"$SBCLOUD_NAME".json && expect 0 wf_v pull --to V2 --delete && echo n > V2/n && expect 0 wf_v push V2 && [ "$(wf_head n) $(wf_h one) $(wf_head z)" = "n 1 z" ] && rm h/.sb-cloud/"$SBCLOUD_NAME".json && echo n2 > V2/n && expect 3 wf_v push V2 && expect 0 wf_v push V2 --force && [ "$(wf_head n) $(wf_h one) $(wf_head z)" = "n2 1 z" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="/$p, pushed to another volume"; rm -rf V2 && expect 0 wf_v pull ${p%/} --to V2 && n=$((n + 1)) && export SBCLOUD_NAME=$name-c$n && expect 0 $B init && expect 0 wf_v push V2 && [ "$(wf_head one)" = 1 ] || { cat out.txt err.txt; fail "$where"; return 1; }
+}
+wf_whole() { # a path's folder that a whole pull makes one of the whole volume, also where an entry can't have a version: it is one of a path until that pull has ended and is recorded, and from then on none
+  local fs had at c rc g wdmk; for fs in "" "-I 128"; do for had in kept gone; do for at in files untell mark base closed ""; do where="/$p, on ext4 $fs, its entry $had, a whole pull${at:+, $at}"; [ "$fs$had$at" != keptuntell ] || continue # (there the new tag is in the old one's place already)
+    wd_end; rm -rf A V h one.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n; mkdir -p A/$p V h; chmod 700 h; echo 1 > A/${p}one; echo z > A/z; wfe=(SBCLOUD_TEST_NONE=1); wdmk=$fs
+    [ "$at" != closed ] || chmod 555 A/$p # (a folder that doesn't let its owner write there, as the path has it, and that has HEAD's files already: a pull can't write any there)
+    wd_make one.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && expect 0 wf_v pull ${p%/} --to V && [ -n "$(wf_tag V)" ] && { [ $had = kept ] || rm h/.sb-cloud/"$SBCLOUD_NAME".json; } && { [ "$at" != closed ] || { chmod 755 V && rm V/one && cp -a A/. V/ && chmod 555 V && chmod 755 A/$p; }; } && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    rc=0; case $at in "" | closed) ;; base) wfe=(SBCLOUD_TEST_FAIL_BASE_WRITE=5) ;; mark) wfe=(SBCLOUD_TEST_FAIL_SYNCFS=5); rc=1 ;; *) wfe=("SBCLOUD_TEST_STEP=stop@$at"); rc=134 ;; esac
+    wf_v pull --to V --delete > out.txt 2> err.txt; [ $? = $rc ] && [ "$(cat V/${p}one) $(cat V/z)" = "1 z" ] || { cat out.txt err.txt; fail "$where: it didn't end with $rc"; return 1; }; wfe=(SBCLOUD_TEST_NONE=1)
+    # (stopped before it was recorded, or marked: refused. But the one that is recorded with its version already, and a marked one that has a tag of its own, which --force may push: it has all the files)
+    if [ $rc != 0 ]; then for c in "push V --force --delete-from-head=99" "push V" "sync V"; do wf_v $c > out.txt 2> err.txt; rc=$?
+      [ "$(wf_h one) $(wf_head z)" = "1 z" ] && if [ -n "$fs" ] || [ $at != mark ] && [ $at != untell ]; then [ $rc = 1 ] && [ "$(gen)" = "$g" ]; fi || { cat out.txt err.txt; fail "$where: $c: exit $rc, HEAD has one: $(wf_h one), z: $(wf_head z)"; return 1; }; done; fi
+    [ "$at" != mark ] || continue; case $at in "" | base) ;; closed) expect 0 wf_v status V && expect 0 wf_v sync V && [ "$(stat -c %a V)" = 555 ] && chmod 755 V || { cat out.txt err.txt; fail "$where: its mode is $(stat -c %a V)"; return 1; } ;; *) expect 0 wf_v pull --to V --delete || { cat out.txt err.txt; fail "$where: pulled again"; return 1; } ;; esac
+    echo n > V/n && expect 0 wf_v status V && expect 0 wf_v sync V && echo n2 > V/n && expect 0 wf_v push V --force && [ "$(wf_h one) $(wf_head z) $(wf_head n)" = "1 z n2" ] || { cat out.txt err.txt; fail "$where: it can't be gone on with as one of the whole volume"; return 1; }
+  done; done
+    # (and the other way round, a folder of the whole volume that a pull makes one of a path: from then on its tag says that. With its entry it is refused also when that pull was stopped at the tag)
+    for at in "" closed files tell told; do case "$fs$at" in tell | told) continue ;; esac; where="/$p, on ext4 $fs, first of the whole volume, then of a path${at:+, $at}"
+      wd_end; rm -rf A V h one.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n; mkdir -p A/$p V h; chmod 700 h; echo 1 > A/${p}one; echo z > A/z; wfe=(SBCLOUD_TEST_NONE=1); wdmk=$fs; [ "$at" != closed ] || chmod 555 A/$p
+      wd_make one.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && chmod 755 A/$p && expect 0 wf_v pull --to V && chmod 755 V/$p && rm -r V/z V/$p && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+      wf_refused() { for c in "push V --force --delete-from-head=99" "push V" "sync V"; do expect 1 wf_v $c && [ "$(gen) $(wf_h one) $(wf_head z)" = "$g 1 z" ] || { cat out.txt err.txt; fail "$where: $1$c: HEAD has one: $(wf_h one), z: $(wf_head z)"; return 1; }; done; }
+      if [ -n "$at" ] && [ $at != closed ]; then wfe=("SBCLOUD_TEST_STEP=stop@$at"); expect 134 wf_v pull ${p%/} --to V; wfe=(SBCLOUD_TEST_NONE=1); wf_refused "" || return 1; fi
+      if [ "$at" = told ]; then mv h/.sb-cloud/"$SBCLOUD_NAME".json was.json && wf_refused "its entry gone, " && mv was.json h/.sb-cloud/"$SBCLOUD_NAME".json || return 1; fi
+      expect 0 wf_v pull ${p%/} --to V && [ -n "$(wf_tag V)" ] && rm h/.sb-cloud/"$SBCLOUD_NAME".json && wf_refused "its entry gone, " && grep -q "a folder of only a sub-path of the volume" err.txt || { cat out.txt err.txt; fail "$where: its entry gone"; return 1; }
+      [ "$at" != closed ] || [ "$(stat -c %a V)" = 555 ] || { fail "$where: its mode is $(stat -c %a V)"; return 1; }
+    done
   done
 }
 wf_anew() { # a folder that was marked by its first pull, so before it had a tag; it is removed, and another is made there, on the same mount and with the same number. (An ext4 with -I 128 and an xfs without crc don't say when a folder was made)
   command -v mkfs.${1%% *} > /dev/null || { echo "($ITEM) no mkfs.${1%% *}: a folder made anew there is left out"; left=1; return 0; }
-  if [ "$1" = "xfs -m crc=0" ]; then rm -rf T0 big0.img; mkdir T0; truncate -s 320M big0.img; mkfs.$1 -q big0.img 2> /dev/null && sudo -n mount -o loop big0.img T0 2> /dev/null && sudo -n umount T0 || { echo "($ITEM) no xfs without crc on this machine: left out"; return 0; }; fi
+  if [ "$1" = "xfs -m crc=0" ]; then rm -rf T0 big0.img; mkdir T0; truncate -s 320M big0.img; mkfs.$1 -q big0.img 2> /dev/null && sudo -n mount -o loop big0.img T0 2> /dev/null && sudo -n umount T0 || { echo "($ITEM) no xfs without crc on this machine: left out"; left=1; return 0; }; fi
   local then no i; for then in "" "push T/V" "sync T/V" "push T/V --fail-on-empty"; do where="/$p, on $1, marked by its first pull, ${then:-the folder itself}${then:+ of one made anew there}"; wd_end; rm -rf A T h big.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n
     mkdir -p A/$p T h; chmod 700 h; echo 1 > A/${p}one; echo 2 > A/${p}two; echo z > A/z; wfe=(SBCLOUD_TEST_FAIL_SYNCFS=5)
     truncate -s 320M big.img && mkfs.$1 -q big.img 2> /dev/null && sudo -n mount -o loop big.img T && sudo -n chown "$(id -u):$(id -g)" T && expect 0 $B init && expect 0 $B push A && wf_stops pull ${p%/} --to T/V && [ -n "$(wf_marked)" ] && [ -z "$(wf_tag T/V)" ] && [ -e T/V/two ] && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
     wfe=(SBCLOUD_TEST_NONE=1)
     if [[ "$1" = *" "* ]] && [ -z "$then" ]; then [ "$(stat -c %W T/V)" = 0 ] || { fail "$where: it does say when"; return 1; }; # (it can't be told from one made anew. One of a path is refused with --force too)
-      echo n > T/V/n; wf_stops push T/V && grep -q "its filesystem can't tell it from a copy" err.txt && [ "$(gen)" = "$g" ] && if [ -n "$p" ]; then expect 1 wf_v push T/V --force && [ "$(gen)" = "$g" ]
+      echo n > T/V/n; wf_stops push T/V && grep -q "its filesystem can't tell it from a copy" err.txt && [ "$(gen)" = "$g" ] && if [ -n "$p" ]; then expect 1 wf_v push T/V --force && [ "$(gen)" = "$g" ] && grep -q "its filesystem doesn't say when a folder was made): nothing can be pushed.*Pull into a new folder on another filesystem" err.txt && ! grep -q "isn't the folder that" err.txt
       else expect 0 wf_v push T/V --force && [ "$(wf_h one) $(wf_h two) $(wf_h n)" = "1 2 n" ] && echo n2 > T/V/n && wf_stops push T/V && [ "$(wf_h n)" = n ]; fi || { cat out.txt err.txt; fail "$where"; return 1; }; continue; fi
     if [ -z "$then" ]; then echo n > T/V/n; rm T/V/two; expect 0 wf_v push T/V && [ "$(wf_h one) $(wf_h two) $(wf_h n)" = "1 none n" ] || { cat out.txt err.txt; fail "$where"; return 1; }; continue; fi
     no=$(stat -c %i T/V); rm -rf T/V; for i in $(seq 500); do mkdir T/V; [ "$(stat -c %i T/V)" != $no ] || break; mv T/V T/V.$i; done
@@ -12389,7 +12804,7 @@ for ITEM in $XFAIL; do
 done
 
 SHARED=$(compgen -A function); shared() { declare -f $SHARED | md5sum; }; shared_was=$(shared)
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 wf15 wf16 wf17 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 wf15 wf16 wf17 wd1 wd2 wd3 wd4 wd5 wd6 wd7 wd8 wd9 wd10 wd11 wd12 wd13 wd14 wd15 wd16 wd17 wd18 wd19 wd20 wd21 wd22 wd23 wd24 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   # (one that gives a name of its own to a function that the others share would break those after it)
@@ -12403,4 +12818,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 wf15 wf16 wf17 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 wf15 wf16 wf17 wd1 wd2 wd3 wd4 wd5 wd6 wd7 wd8 wd9 wd10 wd11 wd12 wd13 wd14 wd15 wd16 wd17 wd18 wd19 wd20 wd21 wd22 wd23 wd24 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"

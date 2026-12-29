@@ -328,6 +328,39 @@ its path. So when it is away for a while, with another folder in its place, the 
 this needs `/proc`: without it, a command that reads the folder stops before it changes anything (exit 1). On other systems the folder is read by its path, and one that takes its place for a
 while and is gone by the end isn't noticed.
 
+**Another disk in the folder** (one that is mounted below it, a folder or a file that is bound there, a btrfs subvolume; on Linux). `sb-cloud`
+records which ones there were when the folder was last synced, and which each of them was. When one is away now, when there is one that
+wasn't there, or another one, or an older state of it, then nothing that is missing under that place counts as deleted: a `push` keeps what
+HEAD has there, and a `sync` merges that part two-way. A warning names each such place, and so does `other_disks` in `--json`: its
+`path`, and as `state` `away`, `new` or `another`. This goes on until the folder has all of HEAD's files there again: a `sync` brings them, but it
+writes nothing into the place of a disk that is away. For such a one it goes on until the disk is back or HEAD has nothing there any more, or until the
+folder itself has all those files, from a person's `pull` say. (Then they are its own, and the disk is a new one when it comes back.) While others don't change anything there, a disk that comes back is the one it was. (After a
+`push --force` over a version that the folder didn't match, it counts as another one at first.)
+- To remove the files of a disk that won't come back from the volume: `sb-cloud rm PATH`. `push --force` keeps them, with
+  `--delete-from-head=N` too: they aren't in the number that it says, and never go by it.
+- When a file under such a place isn't as HEAD has it (other content or permissions), it can't be told which is the newer one: a `push`
+  stops, with nothing pushed at all (exit 1, `refused` is `other-disk`). Mount the right disk, or unmount the wrong one, and push again; or
+  `sync`, which stops with exit 4 where a file differs, as for any conflict; or `push --force`, which takes the folder's own. (A folder of part of
+  the volume isn't merged: it says how to go on with a new folder.) `pull --delete` stops the same way when it would remove a file there that the
+  pulled version doesn't have.
+- When a disk is mounted or unmounted while the folder is read, one that goes away and is back by the end too, `sb-cloud` reads it once more by itself. (It holds
+  each such disk open meanwhile, so that `umount` says that it is busy, but for `umount -l`.) When that happens again, it stops
+  before anything is changed (exit 1, `refused` is `disks-changed`): try again. The same up to the first change that a `sync` makes in the folder, so
+  a disk that comes back meanwhile keeps the work that was never pushed; a person's `pull` stops then at the first time. When a disk comes or goes after that,
+  while files are written, the command ends with an error and the folder isn't recorded as synced. **Don't mount a disk into the folder while a `pull` or a
+  `sync` writes there:** files on it can be written over. When the system's list of mounts can't be read, nothing is done either.
+- A subvolume that is made in the folder while it is read counts as a disk that came. Where a program makes btrfs snapshots inside the folder, a long push can stop
+  because of them each time: have it make them outside.
+- With `--fail-on-empty` the empty place of such a disk isn't something that the folder has: with nothing else there it is refused as an empty one.
+- While a folder isn't recorded as synced because its disk didn't say that it has the files (`error` is `not-on-disk`), a disk in it is known only when
+  it had all of the version before that, and as long as it stays mounted: not after a new start of the machine, not at all with Linux before 6.8, and never when it is a btrfs subvolume, or on any filesystem other than ext, xfs, btrfs, f2fs and tmpfs. A disk that
+  isn't known counts as another one until the folder is recorded again: a file that was deleted on it stays in HEAD, and one that was changed there stops
+  the whole push, with `--last-save` too (HEAD stays, and the push ends with an error).
+- Each such disk gets a tag of its own at its top (as the folder itself has one), by which an older state of it is told apart. Where none can
+  be written (a disk that is read-only, a filesystem without extended attributes) or the filesystem doesn't tell when its top folder was made, it is the same one only while it stays
+  mounted: after each mount it counts as another one, though it is that disk, until a `sync` or a `push` has found all of HEAD's files there. (One of these that is set back
+  while it stays mounted, by its server, say, isn't noticed: what is missing there then counts as deleted.)
+
 **A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
 told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder
 is there by then (`--json`: `stopped_by`). If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that,
@@ -369,10 +402,11 @@ before its first file, leaves the option out: a `sync` then brings HEAD's files 
 anything in it, one stray file too, isn't empty; and a folder that had no files
 when it was last synced, or whose files are gone from HEAD too, deletes nothing and syncs as usual. The versions before keep their files either way.
 
-**`push --force`** makes HEAD what the folder is, whatever others have pushed. From a folder that isn't the recorded one, or where that can't be told (another one, see
+**`push --force`** makes HEAD what the folder is, whatever others have pushed (but for what is on another disk in the folder that isn't there: see above).
+From a folder that isn't the recorded one, or where that can't be told (another one, see
 above; one that was never synced here; one whose record has no version; one marked as not on its disk), it does that only as long as nothing goes from HEAD: when HEAD has a file, a link or an empty
 folder that isn't there, or that is something of another kind there, it stops before anything is written, says how many, and names the disk first (exit 1,
-`refused` is `empty-folder`, or `deletes-from-head` when the folder has files; `--plan` too). **`--delete-from-head=N`** beside `--force` takes up to N of them out of HEAD (`--json`
+`refused` is `empty-folder`, or `deletes-from-head` when the folder has files; `--plan` too). **`--delete-from-head=N`** beside `--force` takes up to N of them out of HEAD (never those of another disk in the folder that isn't there; `--json`
 `removes_files`: how many; the versions before keep them, as long as the history is kept); the folder is the recorded one from then on. When there are more than N by then, since a disk went
 away meanwhile, say, it stops with the new number. After the folder was read, what was stored is compared with HEAD once more: when others lack there than were counted before, or are gone by
 then, it stops too. When the option is given, its N holds for the recorded folder as well; without it that one takes out what was deleted there, as many as they are. So a script that makes a folder anew each time and pushes it with `--force` needs the option as soon as a file has gone. No program should add it by itself, or raise the
@@ -399,6 +433,9 @@ sparse checkout. Its state records the prefix (`foo/blah`) and the snapshot whos
 - `status S` lists S's changes as paths under `/foo/blah`, and says whether HEAD's `/foo/blah` changed since.
 - Deleting every file in S and pushing leaves `/foo/blah` as an empty directory in HEAD; `rm foo/blah` removes it.
 - A whole pull into S (`pull --to S --delete`) makes it a whole folder again.
+- When `~/.sb-cloud` has no record of S any more, on Linux S's own tag still says that it holds only a sub-path: `push`,
+  `sync` and `status` refuse it, with `--force` too, since as the whole volume it would take everything else out of HEAD.
+  (A folder that never got a path's tag, or a copy without its extended attributes, isn't recognized so.)
 
 ## How changes are detected
 

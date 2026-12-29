@@ -901,6 +901,9 @@ macro_rules! with_ids {
     };
 }
 
+// (after the macros that it uses)
+mod places;
+
 /// One command's view of the volume: HEAD, read on its own thread from the start (it is independent of the
 /// repository), and the repository, opened at most once per level per command.
 struct Session<'a> {
@@ -1807,6 +1810,12 @@ struct FolderState {
     /// Why the command that wrote this entry, which ended well, gave the folder no tag: the entry has no version then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     untagged: Option<Untagged>,
+    /// The other disks that were below the folder ([`places`]). None, as in an older version's entry: that isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_disks: Option<Vec<places::Place>>,
+    /// Those of an entry that isn't gone by ([`not_by`]): what is on one that isn't there wasn't deleted in the other folder either.
+    #[serde(skip)]
+    was_disks: Option<Vec<places::Place>>,
     /// For this command only ([`settle`]): why the entry's version doesn't count.
     #[serde(skip)]
     not: Option<NotBy>,
@@ -2492,7 +2501,7 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     if let (Some(_), None, Ok(Some(n))) = (version_of(&f), &f.folder, read_note(&note_path(c, dir))) {
         if n.dir == key && (&n.then.base, &n.then.prefix, &n.then.prefix_base) == (&f.base, &f.prefix, &f.prefix_base) {
             f.client = Some(n.then.client).filter(|x| !x.is_empty()).unwrap_or(f.client);
-            (f.folder, f.old_tag) = (n.then.folder, n.then.old_tag);
+            (f.folder, f.old_tag, f.other_disks) = (n.then.folder, n.then.old_tag, n.then.other_disks);
         }
     }
     // (an entry that was taken out for a pull keeps its own id, so its record in the registry is replaced, not added to)
@@ -2511,7 +2520,7 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
         if let Some(id) = load_state_checked(c)?.get(&key).and_then(|o| same_yet(here, o, &f)) {
             f.folder = Some(id);
         } else {
-            match next_tag(here, &f.client, !unwritten)? {
+            match next_tag(here, &f.client, path_mark(c, &f).as_deref(), !unwritten)? {
                 NextTag::New(id) => {
                     give = Some(id.clone());
                     f.folder = Some(id);
@@ -2523,6 +2532,14 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
                 NextTag::No(why) => untagged = Some(why),
             }
         }
+    }
+    // (and which other disks are below it. One that got no new tag above has places all the same)
+    #[cfg(target_os = "linux")]
+    let (mut places_give, places_tag) = (places::Give::default(), f.folder.as_ref().filter(|_| !f.old_tag).map_or_else(random_name, |id| id.tag.clone()));
+    #[cfg(target_os = "linux")]
+    if here.is_some() && version_of(&f).is_some() && f.other_disks.is_none() {
+        let (all, next) = places::next(dir, &f.client, version_of(&f), &places_tag, !unwritten)?;
+        (f.other_disks, places_give) = (Some(all), next);
     }
     // (tests: a pull's files restored, its base not yet registered; a forget may run here)
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_SET_STATE");
@@ -2608,6 +2625,9 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     f.stamp = Some(index::now_ns());
     #[cfg(target_os = "linux")]
     let client = f.client.clone();
+    // (by what the folder has, not by its entry, which may have no version: see `untagged` and `unbased`. One whose pull was cut off isn't recorded here)
+    #[cfg(target_os = "linux")]
+    let ended_whole = !whole.aside && !is_partial(&whole) && version_of(&whole).is_some();
     st.insert(key, serde_json::to_value(f)?);
     write_states(&p, &st)?;
     // (the entry first, on the disk: until the folder has this tag it isn't that of any entry, and so has no version. The other way round it would
@@ -2617,6 +2637,13 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
         if let Err(e) = give_tag(here, &client, &mut id, !unwritten) {
             return Err(e.context("the folder isn't recorded as synced"));
         }
+    }
+    // (the same for the disks in it: one that hasn't it isn't the one of the entry)
+    #[cfg(target_os = "linux")]
+    places::give(dir, &client, &places_give, &mut [], !unwritten).context("the folder isn't recorded as synced")?;
+    #[cfg(target_os = "linux")]
+    if let Some(here) = here.filter(|_| ended_whole && (has_base || mark_of(c, dir).is_none())) {
+        no_path_any_more(c, here, !unwritten);
     }
     // (a mark that a pull has begun doesn't: the entry can be put back as it was, and then the note says what it said)
     if has_base {
@@ -2814,6 +2841,53 @@ fn is_tag(name: &str) -> bool {
     name.strip_prefix(TAG).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// With what the tags begin that the entry with the id `client` gives a path's folder of the volume `name`. So the folder itself says that it holds
+/// only a path, also when its entry is gone.
+fn path_begin(name: &str, client: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(format!("path\0{client}\0{name}")).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`path_begin`] for an entry `f`; None: it is of the whole volume.
+#[cfg(target_os = "linux")]
+fn path_mark(c: &Conf, f: &FolderState) -> Option<String> {
+    is_partial(f).then(|| path_begin(&c.name, &f.client))
+}
+
+/// A tag that no folder has: a random one, as long as any other, after `begin`.
+#[cfg(target_os = "linux")]
+fn new_tag(begin: Option<&str>) -> String {
+    let random = random_name();
+    begin.map_or(random.clone(), |b| format!("{b}{}", &random[b.len()..]))
+}
+
+/// The names of the tags of the folder `at` that say it is a path's of this volume ([`path_begin`]), from whatever entries, ones that are gone too.
+fn path_tags(c: &Conf, at: &Path) -> Vec<String> {
+    let is = |name: &str, tag: &[u8]| name.strip_prefix(TAG).is_some_and(|client| tag.starts_with(path_begin(&c.name, client).as_bytes()));
+    tags_of(at).into_iter().filter(|(name, tag)| is(name, tag)).map(|(name, _)| name).collect()
+}
+
+/// `here` is recorded as a folder of the whole volume: no older tag says anything else any more. (One that can't be taken off, or is back after the machine
+/// stopped, only refuses.) `anyway`: see [`tag_anyway`]
+#[cfg(target_os = "linux")]
+fn no_path_any_more(c: &Conf, here: &MadeDir, anyway: bool) {
+    let Ok(at) = held_at(here) else { return };
+    let names = path_tags(c, Path::new(&format!("{}/", at.to_string_lossy())));
+    if names.is_empty() {
+        return;
+    }
+    test_step("untell");
+    for name in names.into_iter().filter_map(|name| std::ffi::CString::new(name).ok()) {
+        // SAFETY: NUL-terminated path and name.
+        let off = || match unsafe { libc::removexattr(at.as_ptr(), name.as_ptr()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+        let _ = if anyway { tag_anyway(here, off) } else { off() };
+    }
+    let _ = flush_tag(here);
+}
+
 /// The tag with which the folder at a path was found to be the one of its entry, by [`settle`] in this command, or that it got since.
 static TAGGED: std::sync::Mutex<BTreeMap<PathBuf, String>> = std::sync::Mutex::new(BTreeMap::new());
 
@@ -2889,7 +2963,9 @@ impl std::ops::Deref for Inside {
 fn inside(dir: &Path) -> std::io::Result<Inside> {
     let held = opened(dir).map_or_else(|| hold_dir(dir), Ok)?.held.ok_or_else(|| std::io::Error::other("it isn't held open"))?;
     let p = by_proc(&held)?.ok_or_else(|| std::io::Error::other("folders are read through /proc, which isn't there"))?;
-    NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone(), dir.to_path_buf());
+    // (it can be one in another that is read so)
+    let name = named(dir);
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone(), name);
     Ok(Inside { at: format!("{p}/").into(), _held: Some(held) })
 }
 #[cfg(not(target_os = "linux"))]
@@ -2970,17 +3046,23 @@ fn write_tag(d: &MadeDir, client: &str, tag: &str) -> std::io::Result<()> {
     }
 }
 
-/// [`write_tag`], for a pull: also where the folder's mode, which is the version's by now, doesn't let its owner write there.
+/// [`write_tag`], for a pull: see [`tag_anyway`].
 #[cfg(target_os = "linux")]
 fn write_tag_anyway(d: &MadeDir, client: &str, tag: &str) -> std::io::Result<()> {
+    tag_anyway(d, || write_tag(d, client, tag))
+}
+
+/// Changes a tag also where the folder's mode, which is the version's by now, doesn't let its owner write there.
+#[cfg(target_os = "linux")]
+fn tag_anyway(d: &MadeDir, change: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = d.held.as_ref().ok_or_else(|| std::io::Error::other("it isn't held open"))?.metadata()?.permissions().mode() & 0o7777;
-    match write_tag(d, client, tag) {
+    match change() {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && mode & 0o700 != 0o700 => {}
         done => return done,
     }
     chmod_held(d, mode | 0o700)?;
-    let done = write_tag(d, client, tag);
+    let done = change();
     chmod_held(d, mode)?;
     done
 }
@@ -3021,6 +3103,8 @@ struct Untagged {
     never: bool,
 }
 
+const NO_TIME: &str = "its filesystem doesn't say when a folder was made";
+
 fn untagged(why: &str, never: bool) -> NextTag {
     NextTag::No(Untagged { why: why.into(), never })
 }
@@ -3035,7 +3119,7 @@ fn no_tag_yet(e: &std::io::Error) -> bool {
 /// Tries whether `here` can get another tag, by writing the one that it has once more, or one that no entry names: so what is said before HEAD
 /// moves ([`Publishing`]) is right. `anyway`: see [`write_tag_anyway`].
 #[cfg(target_os = "linux")]
-fn next_tag(here: &MadeDir, client: &str, anyway: bool) -> Result<NextTag> {
+fn next_tag(here: &MadeDir, client: &str, path: Option<&str>, anyway: bool) -> Result<NextTag> {
     if !is_tag(&tag_name(client)) {
         return Ok(untagged("its id in the volume isn't one that this version gives", true));
     }
@@ -3046,14 +3130,24 @@ fn next_tag(here: &MadeDir, client: &str, anyway: bool) -> Result<NextTag> {
         Err(e) if none(&e) => return Ok(untagged(NONE, true)),
         Err(e) => return Err(e).at_with(&here.path, || format!("the tag of {} can't be read", here.path.display())).map_err(Into::into),
     };
-    let tried = had.clone().unwrap_or_else(random_name);
+    let new = || new_tag(path);
+    let tried = had.clone().unwrap_or_else(new);
     let wrote = if anyway { write_tag_anyway(here, client, &tried) } else { write_tag(here, client, &tried) }.and_then(|()| flush_tag(here));
     // (only now: an overlay gives a folder another time with the first write to it)
     let at = stat_which(here.held.as_deref(), &here.path, true).at("can't look at", &here.path)?;
-    let Some(born_ns) = at.1.and_then(|t| i64::try_from(t).ok()) else { return Ok(untagged("its filesystem doesn't say when a folder was made", true)) };
+    let Some(born_ns) = at.1.and_then(|t| i64::try_from(t).ok()) else {
+        // (no entry names a tag there. One that doesn't say that the folder is a path's, from when it was one of the whole volume, say, gives way to one that does. This is before
+        //  the entry is written: until then there is the one that says that a pull of a path has begun)
+        if let Some(tag) = path.filter(|begin| wrote.is_ok() && !tried.starts_with(begin)).map(|begin| new_tag(Some(begin))) {
+            test_step("tell");
+            let _ = if anyway { write_tag_anyway(here, client, &tag) } else { write_tag(here, client, &tag) }.and_then(|()| flush_tag(here));
+            test_step("told");
+        }
+        return Ok(untagged(NO_TIME, true));
+    };
     let id = |tag| DirId { inode: at.0, born_ns, tag, or_tag: None };
     match wrote {
-        Ok(()) => Ok(NextTag::New(id(random_name()))),
+        Ok(()) => Ok(NextTag::New(id(new()))),
         Err(e) if none(&e) => Ok(untagged(NONE, true)),
         Err(e) if no_tag_yet(&e) => Ok(match had.filter(|had| tagged(&here.path).as_ref() == Some(had)) {
             Some(had) => NextTag::Old(id(had), e.to_string()),
@@ -3126,7 +3220,7 @@ fn version_of(f: &FolderState) -> Option<&str> {
 
 /// Has the folder's entry count as one without a version, for this command.
 fn not_by(dir: &Path, f: FolderState, why: NotBy) {
-    let f = FolderState { base: if is_partial(&f) { NO_BASE.into() } else { String::new() }, prefix_base: None, restored_before: None, unchanged_at: None, folder: None, not: Some(why), ..f };
+    let f = FolderState { base: if is_partial(&f) { NO_BASE.into() } else { String::new() }, prefix_base: None, restored_before: None, unchanged_at: None, folder: None, other_disks: None, was_disks: f.other_disks.clone(), not: Some(why), ..f };
     SETTLED.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_string_lossy().into_owned(), f);
 }
 
@@ -3189,7 +3283,7 @@ fn by_entry(c: &Conf, dir: &Path, or: &[String], anew: bool, enough: bool) -> Re
     };
     let at = which_held(dir).at("can't look at", dir)?;
     match (&f.folder, tag) {
-        (Some(id), Some(tag)) if id.is(at, &tag, or) => {
+        (Some(id), Some(tag)) if id.is(at, &tag, or) && f.other_disks.is_some() => {
             set_tagged(dir, Some(tag));
             if f.old_tag && !enough {
                 // (a path's folder is refused, with the same words: `sparse_of`)
@@ -3233,8 +3327,8 @@ struct Publishing {
     /// The folder's record, once HEAD has that version. With the tag that the folder gets after this is written, and before HEAD moves: so a folder
     /// without it, an older copy, isn't taken for the one that was pushed.
     then: FolderState,
-    /// The tags with which the folder is still that of its entry `was`, as long as HEAD never had the version: the new one among them, but not when it
-    /// wasn't the entry's when this was written.
+    /// The tags with which the folder, and the disks in it, are still those of its entry `was`, as long as HEAD never had the version: the new one
+    /// among them, but not for a folder or a disk that wasn't the entry's when this was written.
     #[serde(default)]
     tags: Vec<String>,
 }
@@ -3426,21 +3520,22 @@ fn reserve_note(c: &Conf, here: &MadeDir) -> Result<Room> {
     // (a marked folder's push writes the mark instead)
     if let Some(m) = going(&here.path) {
         let at = || Some(Was::Version(id.clone()));
-        let len = note_bytes(&Mark { head_before: at(), stored_before: Some(id.clone()), word: Some(id.clone()), ..m.then.before(&id) })?.len();
+        let len = note_bytes(&Mark { disks: Some(places::largest(&here.path).0), head_before: at(), stored_before: Some(id.clone()), word: Some(id.clone()), ..m.then.before(&id) })?.len();
         return reserve(Room(mark_path(c, &here.path).with_extension("tmp")), len).context(NO_ROOM);
     }
     // (the record as large as it can get: a version's id, and the path of a folder of part of the volume)
     let prefix = load_state_at(&state_path(c))?.get(&*here.path.to_string_lossy()).and_then(|f| f.prefix.clone());
     let tag = "0".repeat(32);
+    let (places, places_tags) = places::largest(&here.path);
     let folder = Some(DirId { inode: u64::MAX, born_ns: i64::MIN, tag: tag.clone(), or_tag: Some(tag.clone()) });
-    let then = FolderState { base: id.clone(), prefix_base: Some(id.clone()), prefix, client: tag.clone(), folder, old_tag: true, ..Default::default() };
+    let then = FolderState { base: id.clone(), prefix_base: Some(id.clone()), prefix, client: tag.clone(), folder, old_tag: true, other_disks: Some(places), ..Default::default() };
     test_step("reserve");
     let room = Room(p.with_extension("publishing-tmp"));
     (|| -> Result<Room> {
         private_dir(p.parent().unwrap())?;
         stamp_entry(c, &here.path)?;
         // (its own two, and those of a push that was stopped before)
-        let tags = tags_so_far(c, &here.path).len() + 2;
+        let tags = tags_so_far(c, &here.path).len() + places_tags + 2;
         let len = note_of(c, here, &id, u64::MAX, then, vec![tag; tags])?.len();
         reserve(room, len)
     })().context(NO_ROOM)
@@ -3785,6 +3880,10 @@ fn note_of(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: Folder
 /// [`Publishing`]; for a marked folder in its [`Mark`]). When this fails, HEAD must not be moved, but for a push with --last-save.
 fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, then: FolderState) -> Result<Noted> {
     let p = note_path(c, &here.path);
+    // (what a push makes HEAD is what the folder has, with what it kept of HEAD; a merge has others' changes too)
+    if version_of(&then) == Some(&*new.snapshot) {
+        places::also(&here.path, &new.snapshot);
+    }
     mkdir_race_hook("noted", &here.path);
     if other_there(here) {
         let rel = then.prefix.clone().unwrap_or_default();
@@ -3839,12 +3938,12 @@ fn note_push(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, then: Fol
         // (and what that one says still holds)
         None => return Ok(Noted::No),
     };
-    let before = tagged(&here.path);
+    let before = (tagged(&here.path), places::tagged_places(&here.path));
     let done = note_and_tag(c, here, &new.snapshot, new.generation, then, p)
         .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else { NOT_NOTED });
     // (it can be there all the same, when only the directory couldn't be synced, or the folder's tag: HEAD never was that)
     if done.is_err() && matches!(read_note(p), Ok(Some(n)) if n.snapshot == new.snapshot) {
-        unnote(c, here, earlier.as_deref(), before.as_deref());
+        unnote(c, here, earlier.as_deref(), &before);
     }
     Ok(if or_given_up(done)?.is_some() { Noted::Yes(earlier, before) } else { Noted::No })
 }
@@ -3866,7 +3965,8 @@ fn note_and_tag(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: F
         // (all that an earlier note has too: which of them is on the disk after a power failure isn't known)
         let mut tags = tags_so_far(c, &here.path);
         tags.extend(had.filter(|had| !tags.contains(had)));
-        let next = next_tag(here, &then.client, false)?;
+        tags.extend(places::tags(&here.path));
+        let next = next_tag(here, &then.client, path_mark(c, &then).as_deref(), false)?;
         let new = match next {
             NextTag::New(id) => Some(id),
             NextTag::Old(id, why) => {
@@ -3878,18 +3978,27 @@ fn note_and_tag(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: F
             NextTag::No(_) => None,
         };
         if let Some(id) = &new {
-            // (not of a folder that isn't the entry's, an older copy of it, say: with its new tag among `tags` it would be the entry's while HEAD never
-            //  has this version, and what it lacks deleted)
-            let other = SETTLED.lock().unwrap_or_else(|e| e.into_inner()).get(&*here.path.to_string_lossy()).is_some_and(|f| f.not == Some(NotBy::Another));
-            tags.extend((!other).then(|| id.tag.clone()));
             then.folder = Some(id.clone());
         }
+        // (the disks in it get the same one, and another when the folder has none. So they do in a folder that isn't the entry's, an older copy of it, say:
+        //  with its new tag among `tags` it would be the entry's while HEAD never has this version, and what it lacks deleted)
+        let other = SETTLED.lock().unwrap_or_else(|e| e.into_inner()).get(&*here.path.to_string_lossy()).is_some_and(|f| f.not == Some(NotBy::Another));
+        let tag = new.as_ref().filter(|_| !other).map_or_else(random_name, |id| id.tag.clone());
+        let (places, give) = places::next(&here.path, &then.client, version_of(&then), &tag, false)?;
+        then.other_disks = Some(places);
+        tags.push(tag);
         let write = |then: &FolderState| note_of(c, here, id, generation, then.clone(), tags.clone()).and_then(|note| write_whole(p, &p.with_extension("publishing-tmp"), &note));
         write(&then)?;
-        let Some(mut id) = new else { return Ok(()) };
-        if !give_tag(here, &then.client, &mut id, false)? {
-            say_old_tag(&here.path, "it isn't sure that the new one is on the disk");
-            (then.folder, then.old_tag) = (Some(id), true);
+        let mut unsure = false;
+        if let Some(mut id) = new {
+            if !give_tag(here, &then.client, &mut id, false)? {
+                say_old_tag(&here.path, "it isn't sure that the new one is on the disk");
+                (then.folder, then.old_tag) = (Some(id), true);
+                unsure = true;
+            }
+        }
+        unsure |= places::give(&here.path, &then.client, &give, then.other_disks.as_mut().expect("just set"), false)?;
+        if unsure {
             write(&then)?;
         }
         Ok(())
@@ -3941,10 +4050,13 @@ fn lose_base(c: &Conf, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The tag of the folder, and those of the disks in it ([`places`]).
+type HadTags = (Option<String>, BTreeMap<PathBuf, String>);
+
 /// What became of [`note_publishing`]: with --last-save, HEAD moves in any case.
 enum Noted {
     /// With the note that was there, and the folder's tag then, for [`unnote`]
-    Yes(Option<Vec<u8>>, Option<String>),
+    Yes(Option<Vec<u8>>, HadTags),
     /// It couldn't be written
     No,
     /// The folder's disk doesn't answer: nothing is read or written here any more
@@ -3959,7 +4071,7 @@ impl Noted {
     fn undo(&self, c: &Conf, here: &MadeDir) {
         test_step("undo");
         match self {
-            Noted::Yes(earlier, tag) => unnote(c, here, earlier.as_deref(), tag.as_deref()),
+            Noted::Yes(earlier, tags) => unnote(c, here, earlier.as_deref(), tags),
             Noted::Marked(earlier) => put_mark_back(c, here, earlier),
             Noted::No | Noted::Hangs => {}
         }
@@ -3970,8 +4082,11 @@ impl Noted {
 /// (Not when the command is killed before it knows: then the later note is there, of a version that HEAD never was)
 /// The folder gets back the tag that it had, `tag`. Where that can't be done, the note stays when there was none before (HEAD never had what it says, so
 /// the folder's entry counts by it), and an earlier one names the newer tag too.
-fn unnote(c: &Conf, here: &MadeDir, earlier: Option<&[u8]>, tag: Option<&str>) {
-    let p = note_path(c, &here.path);
+fn unnote(c: &Conf, here: &MadeDir, earlier: Option<&[u8]>, tags: &HadTags) {
+    let (p, tag) = (note_path(c, &here.path), tags.0.as_deref());
+    if let (false, Ok(Some(note))) = (tags.1.is_empty(), read_note(&p)) {
+        places::give_back(&here.path, &note.then.client, &tags.1);
+    }
     let mut earlier = earlier.map(<[u8]>::to_vec);
     if let (Some(tag), Ok(Some(note))) = (tag, read_note(&p)) {
         let now = || read_tag(here, &note.then.client).ok().flatten();
@@ -4046,6 +4161,15 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool, old_tag: bool) -> Re
     if !done {
         by_entry(s.c, dir, &tags, anew, old_tag)?;
     }
+    // (and the disks in the folder, by the entry that is gone by: see `places`)
+    let key = dir.to_string_lossy();
+    let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner()).get(&*key).cloned();
+    let entry = match settled.map_or_else(|| load_state_at(&state_path(s.c)).map(|mut all| all.remove(&*key)), |f| Ok(Some(f))) {
+        // (as in `by_entry`)
+        Err(_) if anew => None,
+        entry => entry?,
+    };
+    places::judge(dir, entry.as_ref().filter(|f| !f.aside && (f.not.is_none() && version_of(f).is_some() || f.was_disks.is_some())), &tags, old_tag)?;
     Ok(untold)
 }
 
@@ -4289,6 +4413,9 @@ struct Mark {
     word: Option<String>,
     /// The last of them from before the first push since the machine was started anew
     stored_before: Option<String>,
+    /// The other disks in it, for `next` and `had` alike: the folder's record is of an older version. None: not known ([`places::for_mark`])
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disks: Option<Vec<places::Place>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -4385,7 +4512,13 @@ fn write_mark(c: &Conf, here: &MadeDir, mark: &Mark) -> Result<()> {
         return Ok(());
     }
     let p = mark_path(c, &here.path);
-    write_whole(&p, &p.with_extension("tmp"), &note_bytes(mark)?)
+    let had = match &mark.had {
+        Some(Was::Version(id)) => Some(&**id),
+        _ => None,
+    };
+    let of: Vec<&str> = mark.next.as_deref().into_iter().chain(had).collect();
+    let mark = Mark { disks: places::for_mark(&here.path, mark.disks.as_deref(), &of), ..mark.clone() };
+    write_whole(&p, &p.with_extension("tmp"), &note_bytes(&mark)?)
 }
 
 /// The version that a push was about to make HEAD ([`note_publishing`]) didn't become it.
@@ -4446,16 +4579,26 @@ fn going(dir: &Path) -> Option<Going> {
 
 /// What the mark of `dir` says that the folder has goes in place of its record, for this command: `next` if that is HEAD, else `had`. For a
 /// path's folder, HEAD is any version that has the same at that path. Returns whether HEAD is one of the two, and whether that can be told. Of a folder that isn't
-/// the one of the mark, an older copy of it, say, nothing is known, by its record neither. `given_up`: it isn't asked ([`go_by_mark`]).
+/// the one of the mark, an older copy of it, say, nothing is known, by its record neither, nor of the disks in it. `given_up`: it isn't asked ([`go_by_mark`]).
 fn by_mark(s: &Session, dir: &Path, mark: &Mark, given_up: bool) -> Result<(bool, bool)> {
-    if !given_up && !mark.is_of(dir) {
-        // (without an entry the mark still knows that this is a path's: never taken for the whole volume)
-        let entry = load_state_at(&state_path(s.c))?.remove(&*dir.to_string_lossy());
-        if let Some(f) = entry.or_else(|| Some(prefix_state(mark.prefix.as_deref()?, ""))) {
+    let same = given_up || mark.is_of(dir);
+    // (and what it says of the disks in it, see `places`)
+    let mut entries = if same && mark.disks.is_some() { Default::default() } else { load_state_at(&state_path(s.c))? };
+    let entry = entries.remove(&*dir.to_string_lossy());
+    if !same {
+        places::judge_marked(dir, places::unknown(mark.disks.clone()).as_deref(), entry.as_ref())?;
+        // (whatever the entry says, or without one, the mark knows that this is a path's: never taken for the whole volume)
+        let of_path = mark.prefix.as_deref().filter(|p| entry.as_ref().and_then(|f| f.prefix.as_deref()) != Some(*p)).map(|p| prefix_state(p, ""));
+        if let Some(mut f) = of_path.or(entry) {
+            // (it can be that very one, untouched, where nothing tells it from a copy)
+            if is_partial(&f) && cfg!(target_os = "linux") && which_held(dir).is_ok_and(|at| at.1.is_none()) {
+                f.untagged = Some(Untagged { why: NO_TIME.into(), never: true });
+            }
             not_by(dir, f, NotBy::Another);
         }
         return Ok((false, false));
     }
+    places::judge_marked(dir, mark.disks.as_deref(), entry.as_ref())?;
     let had = match &mark.had {
         Some(Was::Version(id)) => Some(id),
         _ => None,
@@ -4526,7 +4669,7 @@ fn go_by_mark(s: &Session, dir: &Path, force: bool, merge: bool) -> Result<bool>
     let stored_before = if first { last_stored(s, &now)? } else { now.stored_before.clone() };
     if !same {
         // (what it was noted for is another one's, and HEAD can be that very version: nothing that is written from here on says it of this folder)
-        now = Mark { had: None, next: None, ..now }.of(s.c, &open_there(dir).at("can't open", dir)?);
+        now = Mark { had: None, next: None, disks: places::unknown(now.disks.clone()), ..now }.of(s.c, &open_there(dir).at("can't open", dir)?);
     }
     let then = Mark {
         dir: dir.to_string_lossy().into_owned(),
@@ -4584,6 +4727,10 @@ fn nothing_new(c: &Conf, here: &MadeDir, head: &str) -> Result<()> {
     if last_save().is_some() {
         // (whether it answers: see `note_publishing`)
         or_given_up(files_on_disk(here).context("the folder's own disk"))?;
+    }
+    if let Some(m) = going(&here.path).filter(|m| !m.force && places::any(&here.path)) {
+        // (a disk in it that has all of HEAD's files is known from here on, as long as it stays mounted)
+        let _ = write_mark(c, here, &Mark { had: m.then.had, ..m.now });
     }
     pushed(c, here, head).context("HEAD has all of the folder, but it couldn't be noted that it was pushed with --force")
 }
@@ -4953,7 +5100,7 @@ fn open_disks(here: &MadeDir) -> Result<()> {
     let own = open(held.as_raw_fd(), c".").or_else(|e| open(libc::AT_FDCWD, &itself).or_else(|_| open(libc::AT_FDCWD, &above)).map_err(|_| e))
         .at_with(&here.path, || format!("{} can't be opened for reading, so it couldn't be made sure later that its files are on the disk; nothing was changed", here.path.display()))?;
     let mut disks = vec![Disk::new(here.path.clone(), Some(own))];
-    disks.extend(disks_below(&here.path).into_iter().map(|at| Disk::new(at.clone(), open_disk(&at))));
+    disks.extend(disks_below(&here.path).into_iter().map(|at| Disk::new(at.clone(), places::opened_disk(&here.path, &at))));
     let _ = here.disks.set(disks);
     Ok(())
 }
@@ -5748,7 +5895,9 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     #[cfg(not(target_os = "linux"))]
     let source = source.sanitize().map_err(|e| anyhow!("{e}"))?;
     // (a sub-path folder's backup holds only its part of the volume and is never a version: marked so)
-    let mut tags = if root == VOL { "sbcloud" } else { "sbcloud,part" }.to_string();
+    // (and so does one of a folder with other disks than it had: see `places`)
+    let part = root != VOL || places::PART.load(std::sync::atomic::Ordering::Relaxed);
+    let mut tags = if part { "sbcloud,part" } else { "sbcloud" }.to_string();
     if let Some(word) = going(dir).and_then(|m| m.then.word) {
         tags = format!("{tags},{word}");
     }
@@ -5813,7 +5962,11 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     take_unread_parent();
     refusal::refused_read();
     // (and with a folder in it that has a tag, which only the wrapper leaves out: see `is_tag`)
-    let restored = restored.filter(|_| if skip_limit().is_some() { !TAGS_BELOW.load(std::sync::atomic::Ordering::Relaxed) } else { !tags_below(&at) });
+    // (with another disk in it too: that one's top folder has a tag)
+    // (and with --fail-on-empty while one is away: only the wrapper counts its place)
+    let restored = restored.filter(|_| (if skip_limit().is_some() { !TAGS_BELOW.load(std::sync::atomic::Ordering::Relaxed) } else { !tags_below(&at) }) && !places::any(dir));
+    let asked = places::walk(dir, &paths[0]);
+    let restored = restored.filter(|_| !asked);
     let r = match (&skips, restored) {
         (Some(k), _) => wrapped(snap, k)?,
         // (without the local index's trust: the wrapper, so a whole folder's volume root is always there, and the end of
@@ -5853,7 +6006,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     if failed.total > 0 {
         return Err(FileReport { kind: ReportKind::Unreadable, report: failed, dir: dir.into() }.into());
     }
-    let r = r.map_err(|e| said!(e, "backup: {}", named_in(&e.to_string())))?;
+    let mut r = r.map_err(|e| said!(e, "backup: {}", named_in(&e.to_string())))?;
     // (the library takes every file under a tree of the parent that it can't load for a new one. A backup is right all the same: it
     //  reads them again. A dry one's answer, what is new or gone, would be wrong)
     if plan && !logger_on(log::LevelFilter::Off) {
@@ -5865,6 +6018,9 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     // (and when it can't read the parent's snapshot file, it goes on with no parent: a version stored like that would have no history)
     if let (Some(p), true) = (parent, r.parent != parent_id && !old_client()) {
         bail!("couldn't read snapshot {} to compare the folder with it; nothing was committed", short(p));
+    }
+    if let (true, Some(p)) = (plan, parent) {
+        places::count(s, repo, dir, root, p, &mut r, hash)?;
     }
     *LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()) = skips;
     // (strict refuses any error before it saves; kept as a second check)
@@ -6325,7 +6481,15 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
                 }
                 Some(Err(e)) => return Some(Err(e)),
                 Some(Ok(mut e)) => {
+                    if e.node.is_dir() {
+                        places::walked(&e.path);
+                    }
+                    let had = e.node.meta.extended_attributes.len();
                     e.node.meta.extended_attributes.retain(|a| !is_tag(&a.name));
+                    // (each new tag changes that time: the next push would find a new version, and give it another one)
+                    if e.node.meta.extended_attributes.len() != had {
+                        e.node.meta.ctime = None;
+                    }
                     e
                 }
             };
@@ -6869,6 +7033,10 @@ fn whole_for_last_save(dir: &Path, prefix: &str) -> Result<()> {
 }
 
 fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    places::twice(|| push_once(s, dir, seen, plan, force, hash, out))
+}
+
+fn push_once(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).at("no folder", dir)?;
     let _held = if plan { None } else { or_given_up(lock_folder(s.c, &dir))? };
@@ -6948,6 +7116,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     if check_place(s, dir, None, base.as_deref(), force, out)? {
         return Ok(Ok(()));
     }
+    places::say(dir, if force { places::STAYS } else { places::KEPT }, out);
+    let others = hs.is_some() && !places::bad(dir).is_empty();
     check_empty(s, dir, hs.as_deref(), VOL, None, out)?;
     // (--plan: a dry run only. A real push reads the folder once, not twice: its own summary is the report)
     if plan {
@@ -6965,21 +7135,48 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     }
     may_wait(dir, None, out);
     let _room = or_given_up(reserve_note(s.c, here))?;
+    // (nothing is stored when all that the folder lacks is on a disk that isn't there: such a push comes again and again)
+    if let (true, Some(head), None) = (others, hs.as_deref(), last_save()) {
+        if let Some(dry) = places::quiet(s, dir, head, VOL, hash)? {
+            if base != hs {
+                places::unsure(dir);
+            }
+            return push_read(s, here, h, marked, force, &then, &dry, &dry, &push_marker(s.c, dir), out);
+        }
+    }
     // (what this stores isn't from before it, should it be killed)
     if let Some(m) = going(dir).filter(|m| m.now.stored_before != m.then.stored_before) {
         or_given_up(write_mark(s.c, here, &Mark { head_before: m.then.head_before, stored_before: m.then.stored_before, ..m.now }))?;
     }
     waits_no_more();
-    let done = backup_resuming(s, dir, hs.as_deref(), hash, true, out).and_then(|(snap, marker)| push_read(s, here, h, marked, force, &then, &snap, &marker, out));
+    places::PART.store(others, std::sync::atomic::Ordering::Relaxed);
+    let read = backup_resuming(s, dir, hs.as_deref(), hash, true, out);
+    places::PART.store(false, std::sync::atomic::Ordering::Relaxed);
+    let done = read.and_then(|(snap, marker)| {
+        let own = snap.clone();
+        let snap = match hs.as_deref().filter(|_| others) {
+            Some(head) => {
+                test_pause("SBCLOUD_TEST_PAUSE_PART_READ");
+                places::still(dir)?;
+                let snap = storage_only(|| places::kept(s, dir, None, head, snap, force, true))?;
+                if base != hs {
+                    places::unsure(dir);
+                }
+                snap
+            }
+            None => snap,
+        };
+        push_read(s, here, h, marked, force, &then, &own, &snap, &marker, out)
+    });
     // (on the way out the room is given back, and locks are)
     will_end(&done, dir, out);
     done
 }
 
-/// The rest of a push, once its files are read and stored, as `snap` ([`push_held`]). With --last-save all that touches a disk of this machine, a read
+/// The rest of a push, once its files are read and stored, as `snap` ([`push_held`]). `read`: what the folder itself has of that ([`places::kept`]). With --last-save all that touches a disk of this machine, a read
 /// or a listing too, is under the limit from here on ([`may_wait`]), and what only waits for the storage isn't.
 #[allow(clippy::too_many_arguments)]
-fn push_read(s: &Session, here: &MadeDir, h: &HeadRef, marked: bool, force: bool, then: &str, snap: &SnapshotFile, marker: &Path, out: &mut Out) -> Result<Result<(), Stale>> {
+fn push_read(s: &Session, here: &MadeDir, h: &HeadRef, marked: bool, force: bool, then: &str, read: &SnapshotFile, snap: &SnapshotFile, marker: &Path, out: &mut Out) -> Result<Result<(), Stale>> {
     let dir = here.path.as_path();
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
@@ -6988,14 +7185,15 @@ fn push_read(s: &Session, here: &MadeDir, h: &HeadRef, marked: bool, force: bool
     test_step("read");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
     if fail_on_empty() {
-        check_empty(s, dir, hs.as_deref(), VOL, Some(snap), out)?;
+        check_empty(s, dir, hs.as_deref(), VOL, Some(read), out)?;
     }
     still_read(s.c, here, "")?;
+    places::still(dir)?;
     // (what has gone from it while it was read, or was away then)
     if force {
         forced(s, dir, None, true, Some(snap), out)?;
     }
-    check_empty(s, dir, hs.as_deref(), VOL, Some(snap), out)?;
+    check_empty(s, dir, hs.as_deref(), VOL, Some(read), out)?;
     // (nothing changed since HEAD: the backup wrote no snapshot, and HEAD stays as it is (#1050). The folder matches HEAD,
     //  so it is recorded as its base, as a pull would: with --force from another base, the folder now equals HEAD)
     if unchanged(snap) {
@@ -7140,7 +7338,8 @@ enum NoFiles {
     EmptyOther { dir: PathBuf, from: Option<String>, file: Option<String> },
     /// One that isn't known to be the folder that was synced there, with --force ([`forced`]): `files` in HEAD would go. `empty`: it has none itself.
     /// `known`: it is that one, and they are more than --delete-from-head agrees to
-    Forced { dir: PathBuf, from: Option<String>, files: u64, names: String, again: bool, empty: bool, known: bool },
+    /// `stays`: the places of other disks, where what is missing isn't counted and doesn't go
+    Forced { dir: PathBuf, from: Option<String>, files: u64, names: String, again: bool, empty: bool, known: bool, stays: Option<String> },
     /// The same as [`NoFiles::Empty`], where an earlier push left a note that can't be used, for this reason: it may be of another folder
     EmptyNoted { dir: PathBuf, note: PathBuf, why: String },
     /// An empty one in the place of the one the command worked on, with --fail-on-empty
@@ -7207,23 +7406,24 @@ impl std::fmt::Display for NoFiles {
                 write!(f, "{d} is empty, and it isn't the folder that was last synced there; HEAD has files for it: nothing was done. {MOUNT}. \
                     Only if you made this one anew, or want the files here: `{pull}` gets them")
             }
-            NoFiles::Forced { dir, from, files, names, again, empty, known } => {
+            NoFiles::Forced { dir, from, files, names, again, empty, known, stays } => {
                 let (d, there, push) = (dir.display(), from.as_ref().map_or(String::new(), |p| format!(" under /{p}")), dir_cmd("push", dir));
                 let now = if *again { " now, or didn't while it was read" } else { "" };
+                let stays = stays.as_ref().map_or(String::new(), |at| format!(" (what is missing in {at}, where another disk was or is, isn't counted, and stays)"));
                 if *known {
                     let over = if *again { "aren't those that --delete-from-head agreed to when this push began" } else { "are more than --delete-from-head agrees to" };
                     return write!(f, "HEAD has {files} file(s){there} that {d} doesn't have{now}{names}, which {over}: nothing was pushed. If a disk in it isn't mounted, \
                         mount it and run the same command again. Only if these are to go from HEAD: `{push} --force --delete-from-head={files}` makes HEAD{there} \
-                        what is here now, and removes them (the versions before keep them)");
+                        what is here now{stays}, and removes them (the versions before keep them)");
                 }
-                if *empty {
+                if *empty && stays.is_empty() {
                     return write!(f, "{d} is empty, and nothing shows that it is the folder that was last synced there; HEAD has {files} file(s){there}: nothing was pushed. \
                         If its disk isn't mounted, mount it and run the same command again. Only if HEAD is to have no files{there} any more: `{push} --force --delete-from-head={files}` \
                         removes all {files} from it (the versions before keep them)");
                 }
                 write!(f, "nothing shows that {d} is the folder that was last synced there, and HEAD has {files} file(s){there} that it doesn't have{now}{names}: nothing was pushed. \
                     If its disk isn't mounted, mount it and run the same command again. Only if these are to go from HEAD: `{push} --force --delete-from-head={files}` makes HEAD{there} \
-                    what is here now, and removes them (the versions before keep them)")
+                    what is here now{stays}, and removes them (the versions before keep them)")
             }
             NoFiles::EmptyNoted { dir, note, why } => write!(f, "{} is empty, and what an earlier push from there noted ({}) {why}, so whether this is \
                 the folder that was pushed can't be told: nothing was done (--fail-on-empty). If its disk isn't mounted, mount it and run the same command again", dir.display(), note.display()),
@@ -7239,6 +7439,9 @@ impl std::error::Error for NoFiles {}
 /// `--json` of a command that failed: whether that was for a folder without its files, and what else stopped it.
 fn put_stopped(e: &anyhow::Error, out: &mut Out) {
     if let Some(r) = e.downcast_ref::<NoFiles>() {
+        out.put("refused", r.kind());
+    }
+    if let Some(r) = e.downcast_ref::<places::Stop>() {
         out.put("refused", r.kind());
     }
     if let Some(why) = stopped_by(e) {
@@ -7260,7 +7463,10 @@ fn lost(dir: &Path, watch: bool) -> Option<NoFiles> {
     if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Some(NoFiles::Removed(dir.to_path_buf()));
     }
-    (watch && is_empty(dir)).then(|| NoFiles::Empty(dir.to_path_buf()))
+    if watch && is_empty(dir) {
+        return Some(NoFiles::Empty(dir.to_path_buf()));
+    }
+    (watch && places::only_places(dir, dir)).then(|| NoFiles::NothingStored(dir.to_path_buf()))
 }
 
 /// Whether an empty folder in place of what snapshot `over` has at volume path `root` deletes files: `over` has some
@@ -7271,9 +7477,9 @@ fn deletes_files<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>,
 }
 
 /// Whether the backup `read` of a folder, to volume path `root`, has no entry at all. A dry one stores no tree to ask: both have counted the snapshot's
-/// own tree and the folders of `root`, or (a path's folder where the walk found nothing) only the first.
+/// own tree and the folders of `root`, or (a path's folder where the walk found nothing) only the first. The empty place of a disk that isn't there isn't one.
 fn nothing_in(read: &SnapshotFile, root: &str) -> bool {
-    let above = 1 + root.split('/').filter(|p| !p.is_empty()).count() as u64;
+    let above = 1 + root.split('/').filter(|p| !p.is_empty()).count() as u64 + places::met();
     read.summary.as_ref().is_some_and(|m| m.total_files_processed == 0 && m.total_dirs_processed <= above)
 }
 
@@ -7283,7 +7489,7 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
     let some_read = read.and_then(|r| r.summary.as_ref()).is_some_and(|m| m.total_files_processed > 0);
     let empty = !some_read && (is_empty(dir) || held_is(dir, is_empty));
     // (the files can be back by now, as when its disk was away while it was read: what counts then is what was stored of it)
-    let none_stored = fail_on_empty() && read.is_some_and(|r| nothing_in(r, root));
+    let none_stored = fail_on_empty() && (read.is_some_and(|r| nothing_in(r, root)) || !some_read && (places::only_places(dir, dir) || inside(dir).is_ok_and(|at| places::only_places(dir, &at))));
     let Some(over) = over.filter(|_| (empty || none_stored) && !out.obj.contains_key("emptied")) else { return Ok(()) };
     let deletes = if read.is_some() && last_save().is_some() {
         // (emptied while it was read: the versions are read without the cache, which can be on a disk that hangs)
@@ -7301,8 +7507,11 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
         }
         let files = match s.head()?.head.as_ref().filter(|_| last_save().is_none()) {
             Some(head) => {
-                let at = inside(dir).at("can't read", dir)?;
-                let n = with_trees!(s, r => lacking(r, &head.snapshot, root, Some(There::Folder(at.to_path_buf())))?).len();
+                let n = missing(s, dir, head, root)?.len();
+                // (all that HEAD has is on a disk that isn't there, and stays)
+                if n == 0 && !places::bad(dir).is_empty() {
+                    return Ok(());
+                }
                 out.put("removes_files", n);
                 format!(", {n} in HEAD")
             }
@@ -7392,6 +7601,15 @@ fn lacking<S: rustic_core::IndexedTree>(repo: &Repository<S>, head: &str, root: 
     Ok(out)
 }
 
+/// [`lacking`] for the folder `dir`, without what stays in HEAD all the same: what is under the place of a disk that isn't there ([`places`]).
+fn missing(s: &Session, dir: &Path, head: &Head, root: &str) -> Result<BTreeSet<PathBuf>> {
+    let at = inside(dir).at("can't read", dir)?;
+    let mut files = with_trees!(s, r => lacking(r, &head.snapshot, root, Some(There::Folder(at.to_path_buf())))?);
+    let stays = places::bad(dir);
+    files.retain(|p| !stays.iter().any(|b| p.starts_with(&b.0)));
+    Ok(files)
+}
+
 /// [`lacking`] for the version `read`.
 fn not_stored<S: rustic_core::IndexedTree>(repo: &Repository<S>, head: &str, root: &str, read: &SnapshotFile) -> Result<BTreeSet<PathBuf>> {
     // (an empty folder of a path isn't in it)
@@ -7429,8 +7647,7 @@ fn forced(s: &Session, dir: &Path, prefix: Option<&str>, again: bool, read: Opti
     }
     let Some(head) = &s.head()?.head else { return Ok(()) };
     let root = prefix.map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
-    let at = inside(dir).at("can't read", dir)?;
-    let mut files = with_trees!(s, r => lacking(r, &head.snapshot, &root, Some(There::Folder(at.to_path_buf())))?);
+    let mut files = missing(s, dir, head, &root)?;
     // (one that found nothing new has all that HEAD has)
     if let Some(read) = read.filter(|r| !unchanged(r)) {
         files.extend(if last_save().is_some() {
@@ -7447,7 +7664,7 @@ fn forced(s: &Session, dir: &Path, prefix: Option<&str>, again: bool, read: Opti
     // (--fail-on-empty counts more than the option)
     let may = given.filter(|_| known || !fail_on_empty() || !vacant(dir)).unwrap_or(0);
     if files.len() as u64 > may || again && !files.is_subset(&said) {
-        return Err(NoFiles::Forced { dir: dir.to_path_buf(), from: prefix.map(String::from), files: files.len() as u64, names: some_of(&files), again, empty: vacant(dir), known }.into());
+        return Err(NoFiles::Forced { dir: dir.to_path_buf(), from: prefix.map(String::from), files: files.len() as u64, names: some_of(&files), again, empty: vacant(dir), known, stays: places::named(dir) }.into());
     }
     if !files.is_empty() && !again {
         out.say(format!("HEAD {} (generation {}) has {} file(s) that {} doesn't have{}: they go from HEAD (the versions before keep them)",
@@ -7664,7 +7881,15 @@ fn has_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, ro
 /// [`FolderState::prefix_base`]); None for any other folder. A sub-path folder whose pull didn't finish, or whose state
 /// an older CLI rewrote (the sentinel base alone), is refused: nothing shows what it last matched.
 fn sparse_of(s: &Session, dir: &Path) -> Result<Option<(String, String)>> {
-    let Some(f) = load_state_checked(s.c)?.get(&dir.to_string_lossy().to_string()).filter(|f| is_partial(f)).cloned() else {
+    let entry = load_state_checked(s.c)?.remove(&*dir.to_string_lossy());
+    let Some(f) = entry.clone().filter(is_partial) else {
+        // (no entry says which version it has, but the folder itself that it is a path's: taken for the whole volume, --force would leave only its files in HEAD)
+        if entry.as_ref().and_then(version_of).is_none() && inside(dir).is_ok_and(|at| !path_tags(s.c, &at).is_empty()) {
+            bail!("{} was recorded as a folder of only a sub-path of the volume (its tag says so), and there is no record of it here now: not of which path, nor of what it last matched; nothing was done. It can't be \
+                pushed or synced as the whole volume: that would drop everything outside that path from HEAD. Pull the path into a new folder (`{}`), compare the two, copy there \
+                the files you changed or added here (one that differs in HEAD too: put both changes together by hand), delete there what you deleted here, and go on in the new one",
+                dir.display(), pull_cmd(Some("PATH"), "NEW"));
+        }
         return Ok(None);
     };
     // (the disk first, as in `NoFiles`: its changes can't be seen while it is away)
@@ -7681,7 +7906,7 @@ fn sparse_of(s: &Session, dir: &Path) -> Result<Option<(String, String)>> {
             let file = file_at(s, &p).then(|| p.clone());
             Err(NoFiles::EmptyOther { dir: dir.to_path_buf(), from: Some(p), file }.into())
         },
-        (Some(p), None) if f.not == Some(NotBy::Another) => bail!(
+        (Some(p), None) if f.not == Some(NotBy::Another) && !f.untagged.as_ref().is_some_and(|u| u.never) => bail!(
             "{} isn't the folder that was last synced there with /{p} of the volume (another disk, a copy or an older state of it, or one that an earlier sb-cloud \
              recorded), so nothing shows what this one last matched; nothing was done. If that one's disk isn't mounted, mount it and run the same command again. \
              To go on with the folder that is there now: {}",
@@ -8195,6 +8420,8 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     if check_place(s, dir, Some(prefix), Some(pb), force, out)? {
         return Ok(Ok(()));
     }
+    places::say(dir, if force { places::STAYS } else { places::KEPT }, out);
+    let others = theirs.is_some() && !places::bad(dir).is_empty();
     check_empty(s, dir, Some(&head.snapshot), &root, None, out)?;
     if plan {
         mkdir_race_hook("to-plan", dir);
@@ -8206,6 +8433,26 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         return Ok(Ok(()));
     }
     let _room = reserve_note(s.c, here)?;
+    if others && places::quiet(s, dir, &head.snapshot, &root, hash)?.is_some() {
+        if theirs != mine {
+            places::unsure(dir);
+        }
+        still_read(s.c, here, prefix)?;
+        places::still(dir)?;
+        let recorded = if marked {
+            nothing_new(s.c, here, &head.snapshot)?;
+            say_not_recorded(dir, out);
+            true
+        } else {
+            files_on_disk_for(s.c, here, &head.snapshot)?;
+            record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)?
+        };
+        if recorded {
+            out.say(format!("{} has nothing that HEAD's /{prefix} lacks: nothing to push (HEAD {}, generation {})", dir.display(), short(&head.snapshot), head.generation));
+        }
+        out.put("head", &head);
+        return Ok(Ok(()));
+    }
     let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
@@ -8218,10 +8465,17 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         check_empty(s, dir, Some(&head.snapshot), &root, Some(&ours), out)?;
     }
     still_read(s.c, here, prefix)?;
+    places::still(dir)?;
+    // (what HEAD would have: with what stays in it)
+    let read = ours.clone();
+    let ours = if others { places::kept(s, dir, Some(prefix), &head.snapshot, ours, force, false)? } else { ours };
+    if theirs != mine {
+        places::unsure(dir);
+    }
     if force {
         forced(s, dir, Some(prefix), true, Some(&ours), out)?;
     }
-    check_empty(s, dir, Some(&head.snapshot), &root, Some(&ours), out)?;
+    check_empty(s, dir, Some(&head.snapshot), &root, Some(&read), out)?;
     // (our backup's trees aren't in the index this session loaded: open the repository again, once)
     let fresh = s.c.indexed()?;
     // (nothing to push when the backup's /<prefix> holds the same entries, contents and modes as HEAD's: tree ids alone
@@ -8342,17 +8596,23 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     if !plan && theirs != mine {
         s.writing(dir, true)?;
     }
-    let local = sparse_changed(s, dir, &root, pb, hash)?;
+    let others = !places::bad(dir).is_empty();
+    places::say(dir, places::KEPT, out);
+    let local = if others { places::quiet(s, dir, pb, &root, hash)?.is_none() } else { sparse_changed(s, dir, &root, pb, hash)? };
+    places::still(dir)?;
     if !plan {
         // (what was compared: another in its place would be pushed, or lose its files to a pull)
         still_there(s.c, here, prefix, None, "compared")?;
     }
     out.put("prefix", prefix);
-    match (local, theirs != mine) {
+    // (a disk in it that isn't the one it had gets what it lacks)
+    match (local, theirs != mine || !local && others && places::lacking(dir)) {
         (false, false) => {
             if !plan {
                 files_on_disk_for(s.c, here, &head.snapshot)?;
             }
+            // (that one has the same at the path)
+            places::also(dir, &head.snapshot);
             if !plan && pb != head.snapshot && !record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
                 return Ok(Ok(()));
             }
@@ -8361,6 +8621,9 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         }
         (true, false) => {
             sparse_push(s, dir, Some(here).filter(|_| !plan), prefix, pb, plan, false, hash, out)??;
+            if others && !plan {
+                places::fill(dir);
+            }
             Ok(Ok(()))
         }
         (_, true) if lacks.as_ref().is_some_and(|l| l.at.is_some()) => {
@@ -8410,11 +8673,12 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     out.say(format!("folder {} (/{prefix} of the volume)  base {}{}", dir.display(), short(pb),
         if moved { format!("  (HEAD's /{prefix} has changed)") } else { String::new() }));
     let dry = backup_at(s, dir, &root, Some(pb), true, hash)?;
-    let del = with_trees!(s, r => deleted_since_at(r, pb, &root, &dry)?);
+    places::say(dir, places::KEPT, out);
+    let changes = places::ours(dir, local_changes_at(s, dir, pb, &root)?);
+    let del = if places::bad(dir).is_empty() { with_trees!(s, r => deleted_since_at(r, pb, &root, &dry)?) } else { changes.iter().any(|c| c.0 == '-') };
     out.say(format!("vs base: {}{}", plan_line(&dry), if del { "; some files deleted" } else { "" }));
     out.put("vs_base", &dry.summary);
     out.put("deleted", del);
-    let changes = local_changes_at(s, dir, pb, &root)?;
     if !changes.is_empty() {
         out.say(format!("local changes since {} ({}):", short(pb), changes.len()));
     }
@@ -8810,9 +9074,12 @@ fn record_pushed(c: &Conf, here: &MadeDir, prefix: &str, f: FolderState, out: &m
         done => return done.map(|()| true),
     }
     if fail_on_empty() && is_empty(&here.path) {
-        // (the entry is of the folder on the disk, which is still held here. A push that had something new has noted its tag, see `set_state_as`)
+        // (the entry is of the folder on the disk, which is still held here. A push that had something new has noted its tag, see `set_state_as`.
+        //  And with the disks that it had for that same version: an entry that doesn't say them isn't gone by, see `by_entry`)
         let mut f = f;
-        f.folder = load_state_checked(c)?.get(&*here.path.to_string_lossy()).and_then(|had| same_yet(here, had, &f));
+        if let Some((id, disks)) = load_state_checked(c)?.get(&*here.path.to_string_lossy()).and_then(|had| Some((same_yet(here, had, &f)?, had.other_disks.clone()))) {
+            (f.folder, f.other_disks) = (Some(id), disks);
+        }
         set_state(c, &here.path, f).context("HEAD has the push, but it couldn't be recorded for the folder")?;
         out.say(format!("HEAD has what was in the folder. But {}", NoFiles::Swapped(here.path.clone())));
         out.put("replaced", true);
@@ -9283,7 +9550,11 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         trusted(s.c, &at)?;
         none_marks_any(s.c, &at)?;
         // (whether the folder's record can be gone by, should this pull stop half-way: see `first_write`)
+        let compared = places::looked(&at).filter(|_| sync);
         untold = settle(s, &at, held.is_some() && !plan, true, false)?;
+        if let Some(compared) = compared {
+            places::go_on(&at, compared)?;
+        }
         if !plan {
             s.writing(&at, delete)?;
         }
@@ -9424,12 +9695,24 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     };
     let refused = std::cell::Cell::new(false);
     let mark_none = mark.is_none();
+    let listed = ls.clone();
+    // (a sync writes nothing into the place of a disk that is away. A person's pull does: then the folder itself has those files)
+    let left_out = places::left_out(&target, sync && node.is_dir(), listed.clone().filter_map(|r| r.ok()).map(|e| e.0))?;
+    let ls = ls.filter(move |r| !r.as_ref().is_ok_and(|(p, _)| left_out.contains(p)));
+    if node.is_dir() && here.is_some() {
+        places::say(&target, if sync { places::KEPT } else { "this pull puts the version's files there, too" }, out);
+    }
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
         if node.is_dir() {
             none_gone_beneath(s, &target, has_dir).inspect_err(|_| refused.set(true))?;
         }
         let Some(d) = here else { return Ok(()) };
+        // (nor has anybody looked at what is on a disk that came since, whose files the plan may remove or write over)
+        places::still(&d.path).inspect_err(|_| refused.set(true))?;
+        if delete {
+            places::no_extra(&d.path, listed.clone().filter_map(|r| r.ok()).map(|e| e.0)).inspect_err(|_| refused.set(true))?;
+        }
         // (once more, the states read again: an older sb-cloud, which doesn't look for what this one says (see `Session::writing`),
         //  may have pulled into a folder in this one while this pull was planned)
         if delete && !is_empty(&d.path) {
@@ -9490,6 +9773,8 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_RECORD") {
             return Err(e);
         }
+        places::stayed_while_written(&here.path).map_err(|e| said!(e, "{e}. Pull again"))?;
+        places::has_all(s, &here.path, Some(rel), &version, last_base.as_deref(), !sync)?;
         // (recording waits for the folder state's lock)
         record_of(s.c, here, rel, before.as_ref(), if rel.is_empty() {
             let client = before.as_ref().map(|f| f.client.clone()).unwrap_or_default();
@@ -9657,6 +9942,15 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
 }
 
 fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+    let done = places::twice(|| sync_once(s, dir, plan, hash, out))?;
+    // (a path's folder with a disk that isn't the one it had: what it has is pushed, and it gets what it lacks from the version that is HEAD now)
+    if done.is_ok() && places::to_fill() {
+        return places::twice(|| sync_once(&Session::new(s.c, Some(Level::Full))?, dir, plan, hash, out));
+    }
+    Ok(done)
+}
+
+fn sync_once(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     let dir = std::fs::canonicalize(dir).at("can't look at", dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     trusted(s.c, &dir)?;
@@ -9692,6 +9986,9 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     let base = base_of(s.c, dir);
     if check_place(s, dir, None, base.as_deref(), false, out)? {
         return Ok(Ok(()));
+    }
+    if let (Some(b), false) = (base.as_deref(), places::bad(dir).is_empty()) {
+        return sync_other_disks(s, here, plan, hash, b, &head, out);
     }
     if base.as_deref() == Some(head.snapshot.as_str()) {
         let same = unchanged_since(s, dir, &head.snapshot, hash, out)?;
@@ -9734,6 +10031,49 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
         Err(MergeStop::Conflicts(m)) => Ok(Err(Both(None, m))),
         Err(MergeStop::Stale(Stale(why, m))) => Ok(Err(Both(Some(why), m))),
     }
+}
+
+/// A sync of a folder with other disks in it than those of its entry ([`places`]): what is missing there isn't deleted. With nothing else to push,
+/// HEAD's files come to the folder; else that part is merged two-way, and the rest by the version `base`. A disk that is away gets nothing: what would be
+/// written into its place would be hidden once it is mounted.
+fn sync_other_disks(s: &Session, here: &MadeDir, plan: bool, hash: bool, base: &str, head: &Head, out: &mut Out) -> Result<Result<(), Both>> {
+    let dir = here.path.as_path();
+    places::say(dir, places::KEPT, out);
+    if base != head.snapshot {
+        if !plan {
+            s.writing(dir, true)?;
+        }
+        if base_outside_head(s, base)? {
+            return Err(base_not_in_head(dir, None, None, base, &head.snapshot));
+        }
+    }
+    let quiet = places::quiet(s, dir, base, VOL, hash)?.is_some();
+    if !plan {
+        still_there(s.c, here, "", None, "compared")?;
+    }
+    places::still(dir)?;
+    if quiet && base == head.snapshot && !places::lacking(dir) {
+        // (so a disk that has all of HEAD's files is known from here on)
+        if !plan {
+            files_on_disk_for(s.c, here, base)?;
+            if !record_pushed(s.c, here, "", FolderState { base: base.to_string(), ..Default::default() }, out)? {
+                return Ok(Ok(()));
+            }
+        }
+        out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
+        return Ok(Ok(()));
+    }
+    if quiet && places::all_in(s, dir, &head.snapshot)? {
+        out.say(format!("no local changes: pulling HEAD {} (generation {})", short(&head.snapshot), head.generation));
+        pull_fresh(s, None, Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), true, out)?;
+        return Ok(Ok(()));
+    }
+    out.say(format!("merging with HEAD {} (generation {})", short(&head.snapshot), head.generation));
+    Ok(match merge_into_head(s, dir, Some(here).filter(|_| !plan), plan, hash, true, out)? {
+        Ok(()) => Ok(()),
+        Err(MergeStop::Conflicts(m)) => Err(Both(None, m)),
+        Err(MergeStop::Stale(Stale(why, m))) => Err(Both(Some(why), m)),
+    })
 }
 
 /// When the snapshot of the HEAD that the command began from is gone: the HEAD that is there by now, or a HEAD problem (another version
@@ -9785,13 +10125,14 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
             return sparse_status(s, &d, &prefix, &pb, hash, out);
         }
         whole_folder(s.c, &d)?;
+        places::say(&d, places::KEPT, out);
         let base = base_of(s.c, &d);
         let moved = h.as_ref().map(|h| Some(&h.snapshot) != base.as_ref()).unwrap_or(false);
         out.say(format!("folder {}  base {}{}", d.display(), base.as_deref().map(short).unwrap_or("never synced"),
             if moved { "  (HEAD has moved)" } else { "" }));
         if let Some(h) = &h {
             let dry = backup(s, &d, Some(&h.snapshot), true, hash)?;
-            let del = deleted_since(s, &h.snapshot, &dry)?;
+            let del = if places::bad(&d).is_empty() { deleted_since(s, &h.snapshot, &dry)? } else { places::ours(&d, local_changes(s, &d, &h.snapshot)?).iter().any(|c| c.0 == '-') };
             out.say(format!("vs HEAD: {}{}", plan_line(&dry), if del { "; some files deleted" } else { "" }));
             out.put("vs_head", &dry.summary);
             out.put("deleted", del);
@@ -9799,7 +10140,7 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         // (which files: the folder against what it last matched (its base), so the list is what a push would send;
         //  what others changed since is `sb-cloud diff`)
         if let Some(b) = base.as_deref().or(h.as_ref().map(|h| h.snapshot.as_str())) {
-            let changes = local_changes(s, &d, b)?;
+            let changes = places::ours(&d, local_changes(s, &d, b)?);
             let shown = 200;
             if !changes.is_empty() {
                 out.say(format!("local changes since {} ({}):", short(b), changes.len()));
@@ -10382,6 +10723,10 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     snap.tags.add(tag.to_string());
     snap.summary = None;
     let id = repo.save_snapshot(&snap).map_err(|e| said!(e, "save snapshot: {e}"))?.to_hex().to_string();
+    if tag == "push-subtree" {
+        // (as in `push_read`)
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
+    }
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false, last_save: None };
     let noted = of.map(|(here, then)| note_publishing(s.c, here, Some(&head.snapshot), &new, then(&id)).map(|noted| (here, noted))).transpose()?;
@@ -10630,6 +10975,10 @@ impl From<MergeStop> for String {
 }
 
 fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
+    places::twice(|| merge_once(s, dir, seen, plan, hash, require_clean, out))
+}
+
+fn merge_once(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).at("no folder", dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
@@ -10665,7 +11014,10 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
             whether somebody took them out, or this folder has files that were never pushed, can't be told, so nothing was done. `{} --force` puts the files \
             that are here into HEAD", dir.display(), short(&head.snapshot), head.generation, dir_cmd("push", dir))))));
     }
-    if base.as_deref() == Some(head.snapshot.as_str()) {
+    // (a marked folder comes here only while HEAD is what it has: it is pushed)
+    let others = base.is_some() && !places::bad(dir).is_empty() && going(dir).is_none();
+    places::say(dir, places::KEPT, out);
+    if base.as_deref() == Some(head.snapshot.as_str()) && !others {
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(MergeStop::Stale));
     }
@@ -10716,6 +11068,17 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     let repo = &fresh;
     let base_tree = match &base { Some(b) => Some(snapshot(repo, b)?.tree), None => None };
     let theirs = snapshot(repo, &head.snapshot)?.tree;
+    places::still(dir)?;
+    // (under another disk than that version's what is missing wasn't deleted: that part is merged two-way)
+    let trimmed;
+    let (repo, base_tree) = match base_tree.filter(|_| others) {
+        Some(b) => {
+            let b = places::less(repo, b, dir)?;
+            trimmed = s.c.indexed()?;
+            (&trimmed, Some(b))
+        }
+        None => (repo, base_tree),
+    };
     let suffix = format!(".conflict-{}-{}", host().split('.').next().unwrap_or("host").chars().take(16).collect::<String>(),
         jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
     if require_clean {
@@ -10774,10 +11137,14 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     still_there(s.c, here, "", None, "merged").context("the merge isn't committed")?;
     let ours_id = ours.id.to_hex().to_string();
     let backup = |_: &str| FolderState { base: ours_id.clone(), ..Default::default() };
-    let new = match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, Some((here, &backup)), out)? {
+    places::still(dir)?;
+    places::has_all(s, dir, None, &ours_id, None, false)?;
+    // (all that the folder lacked was HEAD's: nothing to commit)
+    let nothing_new = others && same_entries(&fresh2, theirs, merged)?;
+    let new = if nothing_new { head.clone() } else { match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, Some((here, &backup)), out)? {
         Ok(h) => h,
         Err(stale) => return Ok(Err(MergeStop::Stale(stale))),
-    };
+    } };
     if let Some(m) = &marker {
         let _ = std::fs::remove_file(m);
     }
@@ -10786,7 +11153,9 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     // (and our backup is the folder's base before anything else is done with it, so that it is however the rest ends: with the
     //  old base, a file deleted here and put back in HEAD since would be deleted there again. For a disk that went away too)
     mkdir_race_hook("committed", dir);
-    record_read(s.c, here, backup("")).with_context(merged_yet)?;
+    if !nothing_new {
+        record_read(s.c, here, backup("")).with_context(merged_yet)?;
+    }
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
     mkdir_race_hook("to-compare", dir);
@@ -10801,16 +11170,25 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
                 now your backup. Run `{}` to merge the rest", merged_yet(), dir.display(), dir_cmd("sync", dir))));
         }
     };
-    if changed {
+    let meanwhile = || Ok(Err(MergeStop::Stale(Stale(StaleReason::Other, format!(
+        "{}, but {} changed while it was merged, so nothing in it was overwritten. \
+         Run `{}` again to merge the rest.", merged_yet(), dir.display(), dir_cmd("sync", dir))))));
+    if changed || places::changed(dir)? {
         still_there(s.c, here, "", None, "after-compare").with_context(merged_yet)?;
-        return Ok(Err(MergeStop::Stale(Stale(StaleReason::Other, format!(
-            "{}, but {} changed while it was merged, so nothing in it was overwritten. \
-             Run `{}` again to merge the rest.", merged_yet(), dir.display(), dir_cmd("sync", dir))))));
+        return meanwhile();
     }
     test_pause("SBCLOUD_TEST_PAUSE_COMPARED");
+    if others {
+        places::has_all(s, dir, None, &new.snapshot, base.as_deref(), false)?;
+    }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
-    s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, here, &mut o2)).map_err(|e| {
+    let restored = s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, here, &mut o2));
+    // (or a disk in it came or went before the first change)
+    if matches!(&restored, Err(e) if matches!(e.downcast_ref(), Some(places::Stop::Changed(_)))) {
+        return meanwhile();
+    }
+    restored.map_err(|e| {
         let then = if e.is::<NotOnDisk>() { String::new() } else { format!("; run `{}`", dir_cmd("sync", dir)) };
         e.context(format!("{}, but restoring it into {} failed{then}", merged_yet(), dir.display()))
     })?;
@@ -11174,6 +11552,10 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     if p != point || path.is_some_and(|x| x != Path::new(target)) {
         return;
     }
+    // (SBCLOUD_TEST_HOOK_PAUSE=<path>: it only waits there, as `test_pause` does)
+    if std::env::var_os("SBCLOUD_TEST_HOOK_PAUSE").is_some() {
+        return test_pause("SBCLOUD_TEST_HOOK_PAUSE");
+    }
     let f = dir.join(target);
     // (SBCLOUD_TEST_HOOK_DELAY_MS=<ms>: the change lands that long after this point, from another thread, while the
     //  pull goes on: a change made during the proof's wait)
@@ -11371,6 +11753,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
         let r = (restore_counts(&plan), plan.restore_size);
         space_or_refuse(space_at, plan.restore_size.saturating_add(plan.anew_size), dry, out)?;
         if !dry {
+            test_pause("SBCLOUD_TEST_PAUSE_PLANNED");
             first_write()?;
             if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
                 return Err(e);
@@ -11436,6 +11819,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     if dry {
         return Ok((r.0, r.1, None));
     }
+    test_pause("SBCLOUD_TEST_PAUSE_PLANNED");
     first_write()?;
     if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
         return Err(e);
@@ -12014,10 +12398,20 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, here: &MadeDir, out: &mut O
     let dest = Destination::new(dest_root(dir)?, false)?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, &|| still_there(s.c, here, "", None, "to-write"), out)?;
+    let left_out = places::left_out(dir, true, ls.clone().filter_map(|r| r.ok()).map(|e| e.0))?;
+    let ls = ls.filter(move |r| !r.as_ref().is_ok_and(|(p, _)| left_out.contains(p)));
+    let first_write = || {
+        still_there(s.c, here, "", None, "to-write")?;
+        places::still(dir)?;
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_FIRST_WRITE");
+        Ok(())
+    };
+    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, &first_write, out)?;
     out.put("restore_files", counts);
     say_not_set(&dest, NotSet::default(), out);
     report_stale(&snap, "", out)?;
+    places::stayed_while_written(dir)?;
     record_of(s.c, here, "", None, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);
     Ok(())
@@ -12709,7 +13103,7 @@ mod path_tests {
         use clap::CommandFactory;
         let verbs: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).chain(["{verb}".into()]).collect();
         let mut found = vec![];
-        for src in [include_str!("main.rs"), include_str!("index.rs"), include_str!("keyring.rs"), include_str!("limit.rs"), include_str!("marker.rs"), include_str!("progress.rs"),
+        for src in [include_str!("main.rs"), include_str!("index.rs"), include_str!("keyring.rs"), include_str!("limit.rs"), include_str!("marker.rs"), include_str!("places.rs"), include_str!("progress.rs"),
             include_str!("prune.rs"), include_str!("refusal.rs"), include_str!("repair.rs"), include_str!("retention.rs")] {
             // (a text goes on in the next line after a backslash)
             let mut text = String::new();

@@ -7615,6 +7615,19 @@ second_place_any() {
     expect 0 af_v sync V && [ "$(cat V/remote)" = remote ] && [ "$($B cat ${p}mine)" = mine ] || { cat out.txt err.txt; fail "$where: the disk is back"; return 1; }
     $B ls -r > ls.now; ! comm -23 <(sort ls.was) <(sort ls.now) | grep . || { fail "$where: what the folder lacked is out of HEAD"; return 1; }
   done
+  # (a path's folder, with files when it was last synced or none, and HEAD has no folder there any more: no pull makes one, so none is named, and it is as when both have changed)
+  local had; for had in none files; do for how in deleted file link above; do
+    where="gone, $had, HEAD has $how"; p=d; [ $how != above ] || p=d/e
+    af_new d/ && bad=(SBCLOUD_TEST_NONE=1) && rm -rf V && mkdir -p W/$p && rm -rf W/d/y W/$p/* && { [ $had = none ] || echo f > W/$p/f; } && expect 0 $B push W && expect 0 af_v pull $p --to V || { cat out.txt err.txt; fail "$where"; return 1; }
+    case $how in deleted) rm -r W/d ;; file) rm -r W/d && echo file > W/d ;; link) rm -r W/d && ln -s a W/d ;; above) rm -r W/d && echo file > W/d ;; esac
+    expect 0 $B push W && mv V V.own && k=$(headsnap) || { cat out.txt err.txt; fail "$where"; return 1; }
+    af_entry > entry.was
+    for c in "sync V" "sync V --plan" "sync V --fail-on-empty" "sync V --delete-gone"; do
+      expect 4 af_v $c && grep -q "has no folder /$p: there is nothing to sync, and nothing was changed" err.txt && ! grep -q "sb-cloud pull" err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls -ld V; fail "$where: $c"; return 1; }
+    done
+    # (nor is it made on the way to one in it)
+    for c in "sync V/in" "sync V/in --plan" "pull --to V/in"; do expect 1 af_v $c && [ "$(jget out.txt refused)" = folder-gone ] && grep -q "is in, was synced here before and is gone" err.txt && ! grep -q "sb-cloud pull" err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls -ld V; fail "$where: $c"; return 1; }; done
+  done; done
   # (no HEAD: the volume was made anew under its name, so it has no version yet, and the record is from the one before; or HEAD's file is missing. Nothing is
   #  made and nothing is pushed)
   local rc; for how in anew missing; do

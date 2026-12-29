@@ -6250,6 +6250,10 @@ fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
     if !with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) {
         return Ok(None);
     }
+    // (a file there, or a link, is nothing for a folder: a pull of it would put that in the folder's place)
+    if with_trees!(s, r => subtree_at(r, &head.snapshot, &root)?).is_some_and(|(is_dir, ..)| !is_dir) {
+        return Ok(None);
+    }
     let dir = path.to_path_buf();
     Ok(Some(match f {
         None if is_aside(s.c, path) => NoFiles::GoneAside(dir),

@@ -7602,6 +7602,14 @@ second_late() {
   [ $k = 0 ] && [ $lost -ge 1 ] || { cat dropper.seen; fail "$where: exit $k, without a base $lost times"; return 1; }
   # (a write of HEAD that arrives when the push after it was stopped too)
   where="a write that arrives late"; af_first && s3 get HEAD > head.first && af_lost a push V && s3 get HEAD > head.late && s3 put HEAD head.first && af_is "" && af_lost w push V --force && af_is "" && s3 put HEAD head.late && af_after || return 1
+  # (the folder's entry gets a version from somebody else while a push reads the folder, as from a copy of ~/.sb-cloud that is put back: the first note is of
+  #  the entry before that and says nothing any more. The push loses HEAD, and the entry stays as it is)
+  where="another entry meanwhile"; af_first && bad=(SBCLOUD_TEST_NONE=1) && mv V V.own && cp -a V.own V && expect 0 $B sync W && echo o > W/o$RANDOM$RANDOM && af_edit || return 1
+  rm -f lost.*; SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$PWD/lost" af_v push V --force > out.txt 2> err.txt & k=$!
+  waitpause "$PWD/lost" $k && python3 -I -c 'import json, sys
+p = sys.argv[1]; st = json.load(open(p)); e = next(e for k, e in st.items() if k.endswith("/V")); e["base"], e["stamp"] = sys.argv[2], e["stamp"] + 1; json.dump(st, open(p, "w"))' h/.sb-cloud/"$SBCLOUD_NAME".json "$first" \
+    && cp h/.sb-cloud/"$SBCLOUD_NAME".json entry.was && $B push W > w.txt 2>&1; s=$?; touch lost.go; wait $k; k=$?
+  [ $s = 0 ] && [ $k = 3 ] && cmp h/.sb-cloud/"$SBCLOUD_NAME".json entry.was && [ -z "$(ls h/.sb-cloud/*.publishing 2> /dev/null)" ] && af_is "$first" && af_after && rm -rf V.own || { cat out.txt err.txt w.txt; af_entry; fail "$where: exit $k"; return 1; }
   # (and then there is no room to put the first note back)
   canmount || return 78
   where="no room for the first note"; rm -rf h && mkdir h && sudo -n mount -t tmpfs -o size=2m,nr_inodes=400,mode=700,uid=$(id -u) tmpfs h || return 1

@@ -1252,11 +1252,165 @@ PY10
   local c
   for c in "push S --force" "sync S" "status S"; do
     $B $c >out.txt 2>err.txt && { fail "$c succeeded without a matched subtree"; return 1; }
-    grep -q "If you changed nothing in it since, pull it again: .sb-cloud pull d --to " err.txt && grep -q "if you did change something, pull into a new folder (.sb-cloud pull d --to NEW.), compare the two, copy there the files you changed or added here (" err.txt || { tail -n 3 err.txt; fail "$c didn't say how to go on"; return 1; }
+    grep -q "If nothing there has a change of yours that isn't pushed (edited, added or deleted), whenever you made it, pull it again: .sb-cloud pull /d --to .*/S.\. That puts HEAD's files over those that differ and brings back the deleted ones, so if something has" err.txt && grep -q "pull into a new folder (.sb-cloud pull /d --to .*/NEW.), compare the two, copy there the files you changed or added here (one that differs in HEAD too: put both changes together by hand)" err.txt || { tail -n 3 err.txt; fail "$c didn't say how to go on"; return 1; }
   done
   # (what that says: the pull there takes HEAD's files, a new folder leaves the old one alone)
   echo mine > S/k && expect 0 $B pull d --to S.new && [ "$(cat S/k) $(cat S/new)" = "mine more" ] && expect 0 $B pull d --to S && [ "$(cat S/k)" = "$(cat S.new/k)" ] || { fail "a pull into it, or into a new folder"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved"
+  # (the version it last matched is gone: the way on that is named is of this path, not of the whole volume, whose folder would take what is copied back for /k)
+  python3 -I - "$(cd S && pwd -P)" "$HOME/.sb-cloud/$SBCLOUD_NAME.json" <<'PY11' || { fail "couldn't change prefix_base"; return 1; }
+import json, sys
+st = json.load(open(sys.argv[2])); assert st[sys.argv[1]]["prefix_base"]; st[sys.argv[1]]["prefix_base"] = "0" * 64; json.dump(st, open(sys.argv[2], "w"))
+PY11
+  echo again > S/k && expect 1 $B pull d --to S && grep -q "without that base a local edit" err.txt && ! grep -q -- --force err.txt && [ "$(cat S/k)" = again ] && [ "$(gen)" = "$g" ] || { cat err.txt; fail "a pull into a path's folder whose version is gone"; return 1; }
+  cp err.txt gone.txt; expect_fail $B push S --force; [ "$(gen)" = "$g" ] || { fail "push --force without that version moved HEAD"; return 1; }
+  cp gone.txt err.txt; mv S S.old && advised "aside, \`" "\` (an empty" && [ "$(cat S/k)" = "$(cat S.new/k)" ] && [ ! -e S/x ] && cp S.old/k S/k && cp gone.txt err.txt && advised "want to keep and \`" "\`." && [ "$($B cat d/k)" = again ] && ! $B cat k > /dev/null 2>&1 || { cat gone.txt; ls -R S; fail "the way on from a version that is gone"; return 1; }
+}
+# (runs the command that err.txt shows after $1 and before $2 in a shell, as somebody would who copies it; with $3 for the new folder that it names)
+advised() {
+  python3 -I -c 'import sys
+t = open("err.txt", errors="surrogateescape").read(); a, b, new = sys.argv[1:]
+assert t.count(a) == 1, a
+t = t.split(a, 1)[1]; assert b in t, b
+t = t.split(b, 1)[0]; assert t.startswith("sb-cloud ") and "\n" not in t, t
+open("advised.sh", "w", errors="surrogateescape").write("set -u\nsb-cloud() { \"$B\" \"$@\"; }\n" + (t[:t.rindex(" ") + 1] + new if new and t.endswith("/NEW") else t) + "\n")' "$1" "$2" "${3:-}" || return 1
+  B=$B bash advised.sh > advised.txt 2>&1 || { cat advised.sh advised.txt; return 1; }
+}
+# (a command that a message names does what the message says, whatever the path and the folder are called: a shell gets it as it is shown, and a file that was
+#  never pushed is still there. A path named --delete without its slash was the option, on the whole volume)
+itemspp9() { odd_names d --delete "it's" 'a$(touch pwned)`touch pwned`' $'line\nend'; }
+itemspp10() { odd_names -x "my folder" 'a"b' 'a;touch pwned' $'tab\t\'"\\'; }
+odd_names() {
+  local name i=0 dir g; expect 0 $B sync W || return 1
+  for name in "$@"; do
+    i=$((i + 1)); dir="at$i/$name"; mkdir -p "W/$name" "at$i" && echo first > "W/$name/k" && echo $i > W/outside && echo beside > "at$i/beside" && expect 0 $B push W && expect 0 $B pull "/$name" --to "./$dir" || { fail "$name: setting up"; return 1; }
+    # (both changed: the way to HEAD's files, which says --delete itself: in this folder, and with this path's files)
+    echo k2 > "W/$name/k" && expect 0 $B push W && echo mine > "./$dir/mine" && expect 4 $B sync "./$dir" && cp -a "at$i" "keep$i" && g=$(gen) || { cat err.txt; fail "$name: both changed"; return 1; }
+    grep -q -- " --delete. (take HEAD's: your changes here are lost, and files that it doesn't have are removed; " err.txt && advised "choose \`" "\` (take HEAD" && [ "$(ls -A "./$dir")" = k ] && [ "$(cat "./$dir/k" "at$i/beside")" = "$(printf 'k2\nbeside')" ] && [ "$(gen)" = "$g" ] || { cat err.txt; ls -R "at$i"; fail "$name: the pull that both changed names"; return 1; }
+    # (its record has lost what it matched: again, or into a new folder)
+    rm -rf "at$i" && mv "keep$i" "at$i" && python3 -I - "$(cd "./$dir" && pwd -P; echo .)" "$HOME/.sb-cloud/$SBCLOUD_NAME.json" <<'PY' || { fail "$name: couldn't drop prefix_base"; return 1; }
+import json, sys
+k, p = sys.argv[1][:-2], sys.argv[2]; st = json.load(open(p)); st[k].pop("prefix_base", None); json.dump(st, open(p, "w"))
+PY
+    echo edited > "./$dir/k"; expect 1 $B status "./$dir" || { fail "$name: status without what it matched"; return 1; }
+    advised "into a new folder (\`" "\`), compare" "new$i" && [ "$(cat "new$i/k")" = k2 ] && [ ! -e "new$i/outside" ] && [ ! -e "new$i/mine" ] && [ "$(cat "./$dir/k" "./$dir/mine")" = "$(printf 'edited\nmine')" ] || { cat err.txt; ls -R "at$i" "new$i"; fail "$name: into a new folder"; return 1; }
+    advised "pull it again: \`" "\`. That puts" && [ "$(cat "./$dir/k" "./$dir/mine")" = "$(printf 'k2\nmine')" ] && [ ! -e "./$dir/outside" ] && [ "$(gen)" = "$g" ] || { cat err.txt; ls -R "at$i"; fail "$name: pull it again"; return 1; }
+    # (it is gone: a disk that is away, or somebody removed it)
+    mv "at$i" "keep$i" && mkdir "at$i" && expect 1 $B sync "./$dir" && advised "folder itself was removed: \`" "\` makes it anew" && [ "$(cat "./$dir/k")" = k2 ] && [ ! -e "./$dir/outside" ] && [ "$(cat "./keep$i/$name/mine")" = mine ] && [ "$(gen)" = "$g" ] || { cat err.txt; ls -R "at$i"; fail "$name: gone"; return 1; }
+    # (a folder of the whole volume that others were faster than)
+    expect 0 $B pull --to "./whole$i/$name" && echo own > "./whole$i/$name/own$i" && echo $i more > W/outside && expect 0 $B push W && expect 3 $B push "./whole$i/$name" && if [ $((i % 2)) = 1 ]; then advised "run \`" "\` to take"; else advised "their changes, \`" "\` to merge"; fi && [ "$(cat "./whole$i/$name/outside" "./whole$i/$name/own$i")" = "$(printf "$i more\nown")" ] && expect 0 $B sync W || { cat err.txt; fail "$name: somebody pushed first"; return 1; }
+    # (what rm says about the way back)
+    expect 0 $B rm "/$name" && ! $B ls "/$name" > /dev/null 2>&1 && python3 -I -c 't = open("out.txt", errors="surrogateescape").read().split("in the Trash: ")[1].rsplit(" (sb-cloud ", 1)[1]; open("err.txt", "w", errors="surrogateescape").write("so: `sb-cloud %s` (end)\n" % t.strip()[:-1])' && advised "so: \`" "\` (end)" && [ "$($B cat "/$name/k")" = k2 ] && expect 0 $B sync W || { cat out.txt err.txt; fail "$name: restore"; return 1; }
+    [ -z "$(find . -name 'pwned*')" ] || { fail "$name: a part of the name was run"; return 1; }
+  done
+}
+# (what a message says is followed to its end, as a person does, and what was changed in the folder is still there)
+# a disk that is away, with a change on it; the same file changes in HEAD; the message; the disk is back
+itemspp11() {
+  local p how g; expect 0 $B sync W || return 1
+  for p in "" d/; do for how in gone "gone nobase" "gone cut" "empty nobase"; do
+    [ "$p$how" != "d/gone cut" ] || continue
+    rm -rf S S.disk; echo "first $p$how" > W/${p}k && expect 0 $B push W && expect 0 $B pull ${p%/} --to S && echo "mine $p$how" > S/k || { fail "$p, $how: setting up"; return 1; }
+    case $how in *nobase) lose_base S ;; *cut) SBCLOUD_TEST_FAIL_RESTORE=panic $SBH pull --to S --rev HEAD~1 > out.txt 2> err.txt; echo "mine $p$how" > S/k ;; esac || return 1
+    mv S S.disk; [[ $how != empty* ]] || mkdir S; echo "theirs $p$how" > W/${p}k && expect 0 $B push W && g=$(gen) && expect 1 $B sync S --fail-on-empty || { cat out.txt err.txt; fail "$p, $how: the disk is away"; return 1; }
+    # (the harmless command first, the pull after the warning)
+    grep -q "If its disk isn't mounted, mount it, run the same command again, and nothing else: a pull would put HEAD's files over what was changed there\. Only if \(the folder itself was removed\|this is the folder itself, and its files are gone\|the folder itself was removed, or emptied\): .sb-cloud pull " err.txt && ! grep -q "sb-cloud pull.*mount it, run" err.txt || { cat err.txt; fail "$p, $how: what it says"; return 1; }
+    [ ! -d S ] || rmdir S; mv S.disk S; $B sync S --fail-on-empty > out.txt 2> err.txt; [ "$(cat S/k)" = "mine $p$how" ] && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$p, $how: the disk is back: $(cat S/k)"; return 1; }
+  done; done
+}
+# DIR's record doesn't name the version that it last matched any more. (With another argument: nor its path)
+lose_base() {
+  python3 -I - "$(cd "$1" && pwd -P)" "$HOME/.sb-cloud/$SBCLOUD_NAME.json" ${2:-} << 'PY' || fail "couldn't change the record of $1"
+import json, sys
+st = json.load(open(sys.argv[2])); f = st[sys.argv[1]]
+if f.get("prefix"):
+    f.pop("prefix_base")
+    if len(sys.argv) > 3: f.pop("prefix")
+else: f["base"] = ""
+json.dump(st, open(sys.argv[2], "w"))
+PY
+}
+# HEAD has no folder at the path any more: deleted, a file now, or a file above it. No message names a pull that can't work, and the way it names brings the files back
+itemspp12() {
+  local how base g cmd old
+  expect 0 $B sync W && mkdir -p W/a/d && echo beside > W/a/beside && echo root > W/k && echo path > W/a/d/k && expect 0 $B push W && cp -a W W.was || return 1
+  for how in deleted all file above; do for base in kept lost; do
+    rm -rf W S NEW OLD; cp -a W.was W; expect 0 $B push W --force && expect 0 $B pull a/d --to S && echo mine > S/k || { fail "$how, $base: setting up"; return 1; }
+    case $how in deleted) rm -r W/a/d ;; all) rm -r W/a ;; file) rm -r W/a/d; echo f > W/a/d ;; above) rm -r W/a; echo f > W/a ;; esac
+    expect 0 $B push W && g=$(gen) && { [ $base = kept ] || lose_base S; } || return 1
+    for cmd in "sync S" "push S --force"; do
+      # (that puts it back, where it can)
+      case "$how $base $cmd" in "above kept push"*|*lost*|*sync*) ;; *) continue ;; esac
+      $B $cmd > out.txt 2> err.txt; [ $? = $([ "$base $cmd" = "kept sync S" ] && echo 4 || echo 1) ] && [ "$(gen)" = "$g" ] && [ "$(cat S/k)" = mine ] && ! grep -q "pull /a/d --to [^ ]*\`" err.txt || { cat out.txt err.txt; fail "$how, $base, $cmd: what it says"; return 1; }
+      cp err.txt "said.$how.$base.${cmd%% *}"
+    done
+    if [ "$base $how" = "kept deleted" ] || [ "$base $how" = "kept all" ]; then
+      cp said.$how.kept.sync err.txt; grep -q "has changes of its own" err.txt && advised "without your changes: \`" "\`" && [ "$(cat OLD/k)" = path ] && cp said.$how.kept.sync err.txt && advised "nothing was changed. \`" "\` puts the folder back" || { cat err.txt advised.txt; fail "$how, $base: the way it names"; return 1; }
+      [ "$($B cat a/d/k)$($B cat k)" = mineroot ] || { fail "$how, $base: what is in HEAD"; return 1; }; continue
+    fi
+    [ "$base $how" != "kept file" ] || { grep -q "is no longer a directory in HEAD.*--force. puts the folder back" said.file.kept.sync || { cat said.file.kept.sync; fail "$how, $base"; return 1; }; continue; }
+    # (the pull into a new folder, the files into their place there, the push)
+    cp said.$how.$base.sync err.txt; advised "into a new folder (\`" "\`)" && old=$(sed -n "s/.*copy this folder's files to \([^ ]*\), and .sb-cloud push .*NEW.*/\1/p" said.$how.$base.sync) && [ -n "$old" ] || { cat err.txt advised.txt; fail "$how, $base: the way it names"; return 1; }
+    case $how in file|above) grep -q ", move or remove [^ ]*/NEW/" err.txt && rm "$(sed -n "s/.*, move or remove \([^ ]*\) there, .*/\1/p" err.txt)" ;; *) ! grep -q "move or remove" err.txt ;; esac || { cat err.txt; fail "$how, $base: what is in its place"; return 1; }
+    mkdir -p "$old" && cp -a S/. "$old" && expect 0 $B push NEW && [ "$($B cat a/d/k) $($B cat k)" = "mine root" ] || { cat out.txt err.txt; fail "$how, $base: the files aren't back at their path"; return 1; }
+    [ $how = above ] || [ $how = all ] || [ "$($B cat a/beside)" = beside ] || { fail "$how, $base: what was beside it"; return 1; }
+  done; done
+  # (the place that is named isn't there: with an edit in OLD, NEW and the folder itself named OLD, nothing is written over)
+  local c; for how in deleted above; do for c in S OLD; do
+    rm -rf W S NEW* OLD*; cp -a W.was W; expect 0 $B push W --force && expect 0 $B pull a/d --to $c && echo mine > $c/k && mkdir -p OLD NEW/a/d && echo edited | tee NEW/k > NEW/a/d/k && if [ $c = S ]; then echo edited > OLD/k; fi || { fail "$how, $c: setting up"; return 1; }
+    case $how in deleted) rm -r W/a/d ;; above) rm -r W/a; echo f > W/a ;; esac
+    expect 0 $B push W && expect 4 $B sync $c && cat OLD/k NEW/k NEW/a/d/k > edits.was || { cat err.txt; fail "$how, $c: a place that is there"; return 1; }
+    if [ $how = deleted ]; then advised "without your changes: \`" "\` pulls it into a new folder"; else advised "last matched has it: \`" "\` pulls it into a new folder" && advised "into a new folder (\`" "\`)"; fi && [ "$(cat OLD-2/k)" = path ] && cat OLD/k NEW/k NEW/a/d/k | cmp - edits.was || { cat err.txt advised.txt; ls; fail "$how, $c: the edits that were there"; return 1; }
+    [ $how = deleted ] || [ "$(cat NEW-2/k)" = root ] || { ls -R NEW-2; fail "$how, $c: the new folder"; return 1; }
+  done; done
+  rm -rf OLD* NEW*
+  # (which path it was isn't known either: its k isn't the volume's k)
+  rm -rf W S NEW; cp -a W.was W; expect 0 $B push W --force && expect 0 $B pull a/d --to S && echo mine > S/k && lose_base S path && expect 1 $B sync S && grep -q "All its files belong under that one path, not at the volume's root.*copy into that one (not into the new folder's root)" err.txt && advised "into a new folder (\`" "\`), find" && [ "$(cat NEW/k NEW/a/d/k)" = "$(printf 'root\npath')" ] || { cat out.txt err.txt; fail "a path that isn't known"; return 1; }
+}
+# a path's folder that is gone, and HEAD has no folder there any more: exit 4, and no pull is named, which would make a file, or nothing. Whether the folder had files or none,
+# and with a path that is called like an option
+itemspp13() {
+  local name had how g c; expect 0 $B sync W || return 1
+  for name in d --delete; do for had in files none; do for how in file link above deleted there; do
+    [ $how != above ] || [ $name = d ] || continue
+    rm -rf S "./W/$name" W/up; mkdir -p "W/up/$name" "./W/$name"; [ $had = none ] || { echo k > "./W/$name/k"; echo k > "W/up/$name/k"; }
+    p=/$name; [ $how != above ] || p=/up/$name
+    expect 0 $B push W && expect 0 $B pull "$p" --to S && rmdir S 2> /dev/null; rm -rf S
+    case $how in file) rm -rf "./W/$name" && echo f > "./W/$name" ;; link) rm -rf "./W/$name" && ln -s outside "./W/$name" ;; above) rm -rf W/up && echo f > W/up ;; deleted) rm -rf "./W/$name" ;; there) echo more > "./W/$name/more" ;; esac
+    expect 0 $B push W && g=$(gen) || { fail "$p, $had, $how: setting up"; return 1; }
+    if [ $how = there ]; then
+      expect 1 $B --json sync S && [ "$(jget out.txt refused)" = folder-gone ] && [ ! -e S ] && [ "$(gen)" = "$g" ] && advised "folder itself was removed: \`" "\` makes it anew" && [ "$(cat S/more)" = more ] && [ ! -e S/outside ] && [ ! -e S/up ] || { cat out.txt err.txt; ls -R S; fail "$p, $had: the pull that makes it anew"; return 1; }
+      continue
+    fi
+    for c in "sync S" "sync S --plan" "sync S --delete-gone" "sync S --fail-on-empty"; do
+      expect 4 $B $c && [ ! -e S ] && [ "$(gen)" = "$g" ] && ! grep -q "sb-cloud pull" err.txt && grep -q "there is nothing to sync, and nothing was changed. If its disk isn't mounted, mount it and run the same command again" err.txt || { cat out.txt err.txt; fail "$p, $had, $how: $c"; return 1; }
+    done
+  done; done; done
+}
+# an empty folder that has its record: its disk is away, say, and its mount point is there. What stops because HEAD has changed as well says the disk first
+itemspp14() {
+  local p how g c rc; expect 0 $B sync W || return 1
+  for p in "" d/; do for how in changed deleted file above; do
+    c=d; [ $how != above ] || c=up/d
+    if [ -z "$p" ]; then [ $how = changed ] || continue; c=; fi
+    rm -rf S S.disk W/d W/up; mkdir -p W/${c:-d}; echo "first $how" > W/${c:-.}/k; expect 0 $B push W && expect 0 $B pull $c --to S && echo "mine $how" > S/k && mv S S.disk && mkdir S || { cat out.txt err.txt; fail "$p, $how: setting up"; return 1; }
+    case $how in changed) echo theirs > W/${c:-.}/k ;; deleted) rm -r W/d ;; file) rm -r W/d && echo f > W/d ;; above) rm -r W/up && echo f > W/up ;; esac
+    expect 0 $B push W && g=$(gen) && expect 4 $B sync S && [ "$(gen)" = "$g" ] && [ -z "$(ls -A S)" ] || { cat out.txt err.txt; fail "$p, $how: the disk is away"; return 1; }
+    grep -q "S is empty now\. If its disk isn't mounted, mount it, run the same command again, and nothing else: a pull would put HEAD's files over what was changed there\. Otherwise: .*sb-cloud " err.txt && ! tr '\n' ' ' < err.txt | grep -q "sb-cloud p.*mount it, run" || { cat err.txt; fail "$p, $how: what it says"; return 1; }
+    rmdir S; mv S.disk S; expect 4 $B sync S && [ "$(cat S/k)" = "mine $how" ] && [ "$(gen)" = "$g" ] && ! grep -q "is empty now" err.txt || { cat out.txt err.txt; fail "$p, $how: the disk is back"; return 1; }
+  done; done
+  # (an earlier push from there noted another folder, and HEAD has no folder at the path any more: as one whose version isn't known, with --fail-on-empty)
+  needhooks || return 1
+  for how in file link above; do
+    c=d; [ $how != above ] || c=up/d
+    rm -rf S S.disk W/d W/up; mkdir -p W/$c; echo "first $how" > W/$c/k; expect 0 $B push W && expect 0 $B pull $c --to S && echo "mine $how" > S/k && SBCLOUD_TEST_FAIL_BASE_STAT=5 expect 0 $SBH --json push S && [ "$(jget out.txt record_pending)" = True ] && mv S S.disk && mkdir S && expect 0 $B sync W || { cat out.txt err.txt; fail "$how, a note: setting up"; return 1; }
+    case $how in file) rm -r W/d && echo f > W/d ;; link) rm -r W/d && ln -s outside W/d ;; above) rm -r W/up && echo f > W/up ;; esac
+    expect 0 $B push W && g=$(gen) || return 1; rc=1; [ $how != above ] || rc=0
+    for c in "sync S" "sync S --plan" "push S --force"; do
+      expect $rc $B --json $c --fail-on-empty && [ "$(jget out.txt refused)" = "$([ $rc = 0 ] || echo empty-folder)" ] && [ -z "$(ls -A S)" ] && [ "$(gen)" = "$g" ] && ! grep -q "sb-cloud p" err.txt || { cat out.txt err.txt; fail "$how, a note: $c"; return 1; }
+    done
+    rmdir S; mv S.disk S; $B sync S --fail-on-empty > out.txt 2> err.txt; [ $? = 4 ] && [ "$(cat S/k)" = "mine $how" ] && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$how, a note: the disk is back"; return 1; }
+  done
 }
 itemspp8() { # (#899 part 2) status of a sub-path folder lists its changes under /d, against the subtree it last matched,
   # and says when HEAD's /d has changed since
@@ -2150,7 +2304,7 @@ p = os.path.expanduser("~/.sb-cloud/%s.json" % sys.argv[2]); st = json.load(open
 assert "prefix" in st[sys.argv[1]]; del st[sys.argv[1]]["prefix"]; json.dump(st, open(p, "w"))
 PY8
   $B push S --force >out.txt 2>err.txt && { fail "push --force of a sub-path folder whose prefix an older CLI dropped succeeded"; return 1; }
-  grep -q "holds only a sub-path of the volume" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  grep -q "holds only a sub-path of the volume.*Pull the whole volume into a new folder (.sb-cloud pull --to .*/NEW.), find the folder in it that this one was pulled from, compare the two" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved"
 }
 itemsp3() { # (#913 Codex 3) the mark is saved before the subtree is written: when it can't be saved, the sub-path pull
@@ -7115,7 +7269,7 @@ itemnt12() { # versions were removed from the history since the kill, somebody e
     if [ $n = parent ]; then expect 0 v sync V; else
       s3 get HEAD > head.now; listing V > v.now
       for how in "sync V" "push V" "status V" "push V --keep-both"; do
-        expect 1 v $how && grep -q "can't be told.*sb-cloud pull --to NEW" err.txt && cmp -s head.now <(s3 get HEAD) && cmp -s v.now <(listing V) || { cat err.txt; fail "$how, with V's version gone from the history"; return 1; }
+        expect 1 v $how && grep -q "can't be told.*sb-cloud pull --to .*/NEW[-0-9]*\`" err.txt && cmp -s head.now <(s3 get HEAD) && cmp -s v.now <(listing V) || { cat err.txt; fail "$how, with V's version gone from the history"; return 1; }
       done
       # (what it says to do; and a folder without a note, or whose note is void, isn't stopped)
       rm -rf NEW; expect 0 v pull --to NEW && [ -f NEW/z ] && expect 0 $B sync A && [ -f A/mine ] || { fail "what the error says, or another folder"; return 1; }
@@ -7253,7 +7407,7 @@ itemnt17() { # what stands against a note and can pass stops the sync, and the n
   # (it couldn't be read when the note was written: what came since can't be told, and it isn't "again" that helps)
   where="unread when it was noted"; note_start push && echo x > h/.sb-cloud/other.json && cp h/.sb-cloud/other.json h.was/.sb-cloud/ || return 1
   stopat "HEAD moved" push V || return 1
-  putback && rm h/.sb-cloud/other.json && stands "can't be told.*sb-cloud pull --to NEW" || return 1
+  putback && rm h/.sb-cloud/other.json && stands "can't be told.*sb-cloud pull --to .*/NEW[-0-9]*\`" || return 1
   # (HEAD's history can't tell; a pull into the folder is refused, and one into a path's folder; the folder is as it was, and so is what is known of it)
   for how in whole path; do
     where="$how, a pull that was refused"; if [ $how = whole ]; then note_start push; else note_start path; fi || return 1
@@ -7544,7 +7698,7 @@ second_place_empty() {
   # (a path's folder that had no files, and whose push of some was noted; they were taken out since. It is up to date with that, and isn't V)
   where="an empty path"; af_new d/ && rm V/* && expect 0 af_v push V && bad=(SBCLOUD_TEST_FAIL_BASE_STAT=5) && echo 1 > V/1 && expect 0 af_v push V && [ "$(jget out.txt record_pending)" = True ] && af_entry > entry.was && af_away && expect 0 $B sync W && rm W/d/1 && expect 0 $B push W && k=$(headsnap) || return 1
   for c in "0 sync V" "3 push V" "0 push V --force" "0 sync V --plan"; do expect ${c%% *} af_v ${c#* } --fail-on-empty && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; fail "$where: $c is recorded"; return 1; }; done
-  echo remote > W/d/remote && expect 0 $B push W && k=$(headsnap) && expect 1 af_v sync V --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] && grep -q "pull d --to" err.txt && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was && af_back || { cat out.txt err.txt; fail "$where"; return 1; }
+  echo remote > W/d/remote && expect 0 $B push W && k=$(headsnap) && expect 1 af_v sync V --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] && grep -q "pull /d --to" err.txt && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was && af_back || { cat out.txt err.txt; fail "$where"; return 1; }
   af_v sync V --fail-on-empty > out.txt 2> err.txt; $B cat d/remote > /dev/null 2>&1 || { cat out.txt err.txt; fail "$where: the disk is back, and what somebody added is gone"; return 1; }
 }
 second_place_pull() {
@@ -7606,7 +7760,7 @@ second_place_any() {
     fi
     expect 0 $B sync W && mkdir -p W/d && echo remote > W/${p}remote && expect 0 $B push W && $B ls -r > ls.was && k=$(headsnap) || return 1
     for c in "sync V" "sync V --plan" "sync V --fail-on-empty" "sync V/in" "pull --to V/in" $([ $how = emptied ] || echo "sync_V_--delete-gone"); do
-      expect 1 af_v ${c//_/ } && [ "$(jget out.txt refused)" = folder-gone ] && grep -q "If its disk isn't mounted, mount it.*sb-cloud pull ${p%/}.*--to" err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls V; fail "$where: $c"; return 1; }
+      expect 1 af_v ${c//_/ } && [ "$(jget out.txt refused)" = folder-gone ] && grep -q "If its disk isn't mounted, mount it.*sb-cloud pull ${p:+/${p%/} }--to " err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls V; fail "$where: $c"; return 1; }
     done
     # (whoever removed it has it anew with a pull)
     cp -a h h.keep && expect 0 af_v pull ${p%/} --to V && [ "$(cat V/remote)" = remote ] && expect 0 af_v sync V && rm -rf V h && mv h.keep h || { cat out.txt err.txt; fail "$where: a pull makes it anew"; return 1; }
@@ -7623,7 +7777,7 @@ second_place_any() {
     expect 0 $B push W && mv V V.own && k=$(headsnap) || { cat out.txt err.txt; fail "$where"; return 1; }
     af_entry > entry.was
     for c in "sync V" "sync V --plan" "sync V --fail-on-empty" "sync V --delete-gone"; do
-      expect 4 af_v $c && grep -q "has no folder /$p: there is nothing to sync, and nothing was changed" err.txt && ! grep -q "sb-cloud pull" err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls -ld V; fail "$where: $c"; return 1; }
+      expect 4 af_v $c && grep -q "there is nothing to sync, and nothing was changed" err.txt && ! grep -q "sb-cloud pull" err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls -ld V; fail "$where: $c"; return 1; }
     done
     # (nor is it made on the way to one in it)
     for c in "sync V/in" "sync V/in --plan" "pull --to V/in"; do expect 1 af_v $c && [ "$(jget out.txt refused)" = folder-gone ] && grep -q "is in, was synced here before and is gone" err.txt && ! grep -q "sb-cloud pull" err.txt && [ ! -e V ] && [ "$(headsnap)" = "$k" ] && af_entry | cmp -s - entry.was || { cat out.txt err.txt; ls -ld V; fail "$where: $c"; return 1; }; done
@@ -7838,7 +7992,7 @@ itemls8() { # the same begun by a push, an ordinary one, whose files the disk ma
   # (a folder with the path d of the volume: HEAD may move elsewhere, here by a folder with the path e)
   expect 0 $B sync A && mkdir A/e && echo 1 > A/e/f && expect 0 $B push A && rm -rf E && expect 0 $B pull e --to E || return 1
   note_start path && SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v push V && unsure "a path's push" && goeson && echo 2 > E/f && expect 0 $B push E && goeson same && echo c > V/c && goeson && ! grep -q "last push" err.txt && unsure "after a path's pushes" || { cat out.txt err.txt; fail "a path's folder"; return 1; }
-  expect 0 $B sync A && [ "$(cat A/d/c)" = c ] && echo theirs > A/d/theirs && expect 0 $B push A && stays 3 push V && grep -q "pull d --to NEW" err.txt && goeson --force && expect 0 $B sync A && [ ! -e A/d/theirs ] && [ -f A/x ] && [ -f A/e/f ] || { cat out.txt err.txt; fail "a path's folder, and somebody's push there"; return 1; }
+  expect 0 $B sync A && [ "$(cat A/d/c)" = c ] && echo theirs > A/d/theirs && expect 0 $B push A && stays 3 push V && grep -q "pull /d --to NEW" err.txt && goeson --force && expect 0 $B sync A && [ ! -e A/d/theirs ] && [ -f A/x ] && [ -f A/e/f ] || { cat out.txt err.txt; fail "a path's folder, and somebody's push there"; return 1; }
   # (half-way: nobody knows what is there, and the same pull goes through later)
   note_start push && rm V/mine && expect 0 v push V && somebody && g=$(headsnap) && SBCLOUD_TEST_FAIL_APPLY=1 expect 1 v pull --to V && unmarked && expect 3 v push V && expect 3 last half && [ "$(headsnap)" = "$g" ] && expect 0 v pull --to V && expect 0 v sync V && [ "$(v_base)" = "$g" ] || { cat out.txt err.txt; fail "a pull that broke off half-way"; return 1; }
   note_start push && expect 0 python3 -I -c 'import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); os.environ["HOME"] = os.getcwd() + "/h"; os.execv(sys.argv[1], sys.argv[1:])' $SBH --json push V --last-save ign --disk-wait 20 && [ -z "$(jget out.txt not_recorded)" ] && unmarked || { cat out.txt err.txt; fail "SIGCHLD ignored"; return 1; }
@@ -11570,7 +11724,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -11582,4 +11736,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"

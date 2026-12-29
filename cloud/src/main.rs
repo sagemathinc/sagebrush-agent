@@ -1087,7 +1087,7 @@ fn read_head(op: &opendal::Operator, repo_dir: &str, committed: impl FnOnce() ->
         HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? && committed()? => {
             Err(HeadProblem("HEAD is missing, but the volume has snapshots. A first push that was stopped just before it wrote HEAD leaves it so: \
                              `sb-cloud repair-head` shows what is there, `sb-cloud repair-head --apply --snapshot ID` takes the version, and then \
-                             `sb-cloud sync` of the folder goes on".into()).into())
+                             `sb-cloud sync DIR` (the folder) goes on".into()).into())
         }
         r => Ok(r),
     }
@@ -2154,8 +2154,8 @@ fn whole_folder(c: &Conf, dir: &Path) -> Result<()> {
         bail!(
             "{} holds only {p} of the volume (it was pulled from that sub-path), so it can't be pushed, synced or \
              compared as the whole volume: that would drop everything outside {p} from HEAD. Pull the whole volume \
-             into a folder (`sb-cloud pull --to DIR`) and work in that part of DIR instead.",
-            dir.display()
+             into a folder (`{}`) and work in that part of DIR instead.",
+            dir.display(), pull_cmd(None, "DIR")
         );
     }
     Ok(())
@@ -3352,10 +3352,14 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
         if anew {
             return Ok(true);
         }
+        let prefix = note.then.prefix.as_deref();
+        let next = match prefix.and_then(|p| head_lacks(s, p)) {
+            Some(l) => format!("{}. {}", l.is(), l.way_on(dir, None)),
+            None => format!("Pull HEAD into a new folder (`{}`), compare the two, copy there the files you changed or added here (one that differs in HEAD too: \
+                             put both changes together by hand), and go on in the new one", pull_cmd(prefix, &dir_word(&beside(dir, "NEW")))),
+        };
         bail!("an earlier push of {} was stopped before it was recorded here, and whether HEAD and this folder have had its version {} since can't be told: \
-               {why}. Nothing was changed. Pull HEAD into a new folder (`sb-cloud pull{} --to NEW`), compare the two, copy there the files you \
-               changed or added here (one that differs in HEAD too: put both changes together by hand), and go on in the new one",
-              dir.display(), short(&note.snapshot), note.then.prefix.as_ref().map(|p| format!(" {p}")).unwrap_or_default())
+               {why}. Nothing was changed. {next}", dir.display(), short(&note.snapshot))
     };
     match had {
         Some(true) => {}
@@ -3789,11 +3793,134 @@ enum Why {
     Whichever(PathBuf),
 }
 
-/// The way on from a marked folder, one of the volume's path `prefix`.
+/// `name` as one word of a shell's command line, in quotes only if it needs them: a message's command is copied and run, and a path with a
+/// space, a quote or a `$(...)` would be something else there.
+fn word(name: &std::ffi::OsStr) -> String {
+    let bytes = name.as_encoded_bytes();
+    if !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"/._-+,:@%".contains(b)) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    match name.to_str().filter(|n| !n.chars().any(char::is_control)) {
+        Some(n) => format!("'{}'", n.replace('\'', r"'\''")),
+        // (a line end, another control character, or bytes that aren't text: as bash, zsh and ksh take them)
+        None => {
+            let mut out = String::from("$'");
+            for &b in bytes {
+                match b {
+                    b'\'' | b'\\' => out.extend(['\\', b as char]),
+                    b' '..=b'~' => out.push(b as char),
+                    b => out.push_str(&format!("\\{b:03o}")),
+                }
+            }
+            out + "'"
+        }
+    }
+}
+
+/// The folder `dir` in a command that a message advises. (One that begins with a dash isn't an option)
+fn dir_word(dir: &Path) -> String {
+    let dash = dir.as_os_str().as_encoded_bytes().starts_with(b"-");
+    word(if dash { Path::new(".").join(dir) } else { dir.to_path_buf() }.as_os_str())
+}
+
+/// The volume's path `path` in one, with its slash: without that, a path named `--delete` would be the option.
+fn path_word(path: &str) -> String {
+    word(format!("/{path}").as_ref())
+}
+
+/// The command `sb-cloud <verb> <name>`, for a message; `name` is one of the words above. Every command with a name in it that a message
+/// advises is made by this one, [`dir_cmd`] or [`pull_cmd`] (a unit test looks for others). Its options come after it.
+fn cmd(verb: &str, name: &str) -> String {
+    format!("sb-cloud {verb} {name}")
+}
+
+fn dir_cmd(verb: &str, dir: &Path) -> String {
+    cmd(verb, &dir_word(dir))
+}
+
+/// The command `sb-cloud pull [<path>] --to <to>`, for a message; `to` is a [`dir_word`], or what stands for one.
+fn pull_cmd(path: Option<&str>, to: &str) -> String {
+    let path = path.filter(|p| !p.is_empty()).map(|p| path_word(p) + " ").unwrap_or_default();
+    format!("sb-cloud pull {path}--to {to}")
+}
+
+/// A place in `at` for a new folder, for a message: `name`, or `name-2` and so on. Nothing is there now, so a pull into it writes over nothing.
+fn free(at: &Path, name: &str) -> PathBuf {
+    let mut place = at.join(name);
+    for n in 2.. {
+        if std::fs::symlink_metadata(&place).is_err() {
+            break;
+        }
+        place = at.join(format!("{name}-{n}"));
+    }
+    place
+}
+
+/// The same beside the folder `dir`.
+fn beside(dir: &Path, name: &str) -> PathBuf {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    free(dir.parent().unwrap_or(&dir), name)
+}
+
+/// The way on from a marked folder, one of the volume's path `prefix`. (Beside it may be the same disk)
 fn new_folder(prefix: Option<&str>) -> String {
-    format!("Pull into a new folder, on a disk that is all right (`sb-cloud pull{} --to NEW`), and copy there the files you changed or added here, \
-             after a look at each.",
-        prefix.map(|p| format!(" {p}")).unwrap_or_default())
+    format!("Pull into a new folder, on a disk that is all right (`{}`, or another place where nothing is yet), and copy there the files you changed or added here, \
+             after a look at each.", pull_cmd(prefix, &dir_word(&free(Path::new(""), "NEW"))))
+}
+
+/// The volume's path `p`, which a version has no folder at any more.
+struct Lacks<'a> {
+    p: &'a str,
+    /// What isn't a folder there now: `p` itself, or a path that it is below. None: nothing is at `p`
+    at: Option<String>,
+    /// The nearest folder above that is there, "" for the volume's own
+    top: String,
+}
+
+/// Whether version `sn` lacks the folder `p`.
+fn lacks<'a, S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &SnapshotFile, p: &'a str) -> Result<Option<Lacks<'a>>> {
+    let mut top = String::new();
+    for (end, _) in p.match_indices('/').chain([(p.len(), "")]) {
+        match node_at(repo, sn, &format!("{VOL}/{}", &p[..end]))? {
+            Some(n) if n.is_dir() => top = p[..end].to_string(),
+            n => return Ok(Some(Lacks { p, at: n.map(|_| p[..end].to_string()), top })),
+        }
+    }
+    Ok(None)
+}
+
+/// The same of HEAD. (What a message says goes by it: when it can't be read, that isn't what stopped the command)
+fn head_lacks<'a>(s: &Session, p: &'a str) -> Option<Lacks<'a>> {
+    let head = s.head().ok()?.head.as_ref()?;
+    (|| -> Result<_> { with_trees!(s, r => lacks(r, &snapshot(r, &head.snapshot)?, p)) })().ok().flatten()
+}
+
+impl Lacks<'_> {
+    /// (the first word of a sentence)
+    fn is(&self) -> String {
+        match &self.at {
+            None => format!("HEAD doesn't have /{} any more", self.p),
+            Some(at) => format!("/{at} is not a directory in HEAD any more (someone replaced it)"),
+        }
+    }
+
+    /// The way on for the files of the folder `dir`, which holds `p`: a pull of `p` can't work. `had`: a version that has it, if one is known.
+    fn way_on(&self, dir: &Path, had: Option<&str>) -> String {
+        let new = beside(dir, "NEW");
+        let rest = self.p.strip_prefix(self.top.as_str()).unwrap_or(self.p).trim_start_matches('/');
+        let place = new.join(rest);
+        let first = match &self.at {
+            Some(at) => format!(", move or remove {} there", word(new.join(at.strip_prefix(self.top.as_str()).unwrap_or(at).trim_start_matches('/')).as_os_str())),
+            None => String::new(),
+        };
+        let pull = pull_cmd(Some(self.p), &dir_word(&beside(dir, "OLD")));
+        let old = match had {
+            Some(id) => format!("The version that this folder last matched has it: `{pull} --rev {}` pulls it into a new folder", short(id)),
+            None => format!("An older version may have it: `sb-cloud log` lists them, and `{pull} --rev ID` pulls it from one into a new folder"),
+        };
+        format!("To bring this folder's files back into the volume: pull {} into a new folder (`{}`){first}, copy this folder's files to {}, and `{}`. {old}",
+            if self.top.is_empty() { "the whole volume".into() } else { format!("/{}", self.top) }, pull_cmd(Some(&self.top), &dir_word(&new)), word(place.as_os_str()), dir_cmd("push", &new))
+    }
 }
 
 const FORCE: &str = "(A push with --force makes the folder's files HEAD as they are: for somebody who has looked at them)";
@@ -5597,15 +5724,24 @@ fn base_outside_head(s: &Session, base: &str) -> Result<bool> {
 /// The refusal of a pull, sync or merge into `dir`, whose base `base` can't be used (gone, or outside HEAD's list):
 /// without a base, local edits can't be told from stale copies, nor HEAD's deletions from local additions, so nothing
 /// is restored, merged or deleted. Exit 1, error "base-not-in-head", nothing written.
-fn base_not_in_head(dir: &Path, base: &str, head: &str) -> anyhow::Error {
+/// `prefix`: the volume's path that the folder holds, if it isn't one of the whole volume.
+/// `lacks`: HEAD has no folder there any more.
+fn base_not_in_head(dir: &Path, prefix: Option<&str>, lacks: Option<&Lacks>, base: &str, head: &str) -> anyhow::Error {
+    // (a path's folder is compared with its base by a push with --force too)
+    let force = if prefix.is_some() { String::new() } else {
+        format!(" Only if this folder is known to be the copy to keep: `{} --force` publishes it as it is, DISCARDING HEAD's changes that aren't \
+            in it (those stay only in older snapshots, until retention removes them)", dir_cmd("push", dir))
+    };
+    let next = match lacks {
+        Some(l) => format!("{}. {}", l.is(), l.way_on(dir, None)),
+        None => format!("Next, losing nothing: move {d} aside, `{}` (an empty folder), copy back what you want to keep and `{}`.{force}",
+            pull_cmd(prefix, &dir_word(dir)), dir_cmd("sync", dir), d = dir.display()),
+    };
     prune::stop_err("base-not-in-head", format!("{d} last matched {b}, which can't be read through HEAD's index list \
         (HEAD {h} was moved back past it, which usually means someone else changed the volume, or that snapshot is \
         gone): without that base a local edit \
-        can't be told from a stale copy, so nothing was restored, merged or deleted, and nothing written. Next, losing \
-        nothing: move {d} aside, `sb-cloud pull --to {d}` (an empty folder), copy back what you want to keep and \
-        `sb-cloud sync {d}`. Only if this folder is known to be the copy to keep: `sb-cloud push {d} --force` publishes \
-        it as it is, DISCARDING HEAD's changes that aren't in it (those stay only in older snapshots, until retention \
-        removes them)", d = dir.display(), b = short(base), h = short(head)))
+        can't be told from a stale copy, so nothing was restored, merged or deleted, and nothing written. \
+        {next}", d = dir.display(), b = short(base), h = short(head)))
 }
 
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
@@ -5846,7 +5982,7 @@ fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool
     if !marked {
         settle(s, &dir, !plan, force)?;
     }
-    if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
+    if let Some((prefix, pb)) = sparse_of(s, &dir)? {
         if last_save().is_some() {
             bail!("{} holds only part of the volume (/{prefix}): --last-save is for a whole one", dir.display());
         }
@@ -5881,10 +6017,10 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         }
         return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first: HEAD is {} (generation {}, from {}), but {} last matched {}.\n  \
-             run `sb-cloud sync {}` to take their changes, push --keep-both to merge, or push --force to replace HEAD\n  \
+             run `{}` to take their changes, `{push} --keep-both` to merge, or `{push} --force` to replace HEAD\n  \
              (theirs stay in history).",
             short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing"),
-            dir.display()))));
+            dir_cmd("sync", dir), push = dir_cmd("push", dir)))));
     }
     if check_place(s, dir, None, base.as_deref(), out)? {
         return Ok(Ok(()));
@@ -6041,6 +6177,15 @@ fn push_read(s: &Session, here: &MadeDir, h: &HeadRef, marked: bool, then: &str,
 
 // ---------- a folder that is gone or empty, where HEAD has files (#1271) ----------
 
+/// What comes first when a folder is gone, or empty: its disk may only be away. (A pull, said without this for the other case, would be run after
+/// the disk is back, over what was changed there)
+const MOUNT: &str = "If its disk isn't mounted, mount it, run the same command again, and nothing else: a pull would put HEAD's files over what was changed there";
+
+/// The same for a message about both sides' changes: an empty folder has them because its disk is away, say, and those on the disk aren't seen.
+fn empty_now(dir: &Path) -> String {
+    if is_empty(dir) { format!(" {} is empty now. {MOUNT}. Otherwise:", dir.display()) } else { String::new() }
+}
+
 /// A folder without files that doesn't replace a version with some: exit 1, `--json` `refused`.
 #[derive(Debug)]
 enum NoFiles {
@@ -6079,38 +6224,38 @@ impl std::fmt::Display for NoFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NoFiles::Gone { dir, from } => {
-                let (d, from) = (dir.display(), from.as_ref().map(|p| format!("/{p} ")).unwrap_or_default());
-                write!(f, "{d} was synced here before and is gone, and HEAD has files there: nothing was done. If its disk \
-                    isn't mounted, mount it. To get the files back: `sb-cloud pull {from}--to {d}`. To remove them from the \
-                    volume: `sb-cloud sync {d} --delete-gone`")
+                let (d, pull, sync) = (dir.display(), pull_cmd(from.as_deref(), &dir_word(dir)), dir_cmd("sync", dir));
+                write!(f, "{d} was synced here before and is gone, and HEAD has files there: nothing was done. {MOUNT}. \
+                    Only if the folder itself was removed: `{pull}` makes it anew with HEAD's files, or `{sync} --delete-gone` removes them from \
+                    the volume")
             }
             NoFiles::GoneEmpty { dir, from } => {
-                let (d, from) = (dir.display(), from.as_ref().map(|p| format!("{p} ")).unwrap_or_default());
-                write!(f, "{d} was synced here before, without any files then, and is gone, and HEAD has files there: nothing was done. If \
-                    its disk isn't mounted, mount it. If you removed the folder, or to have it anew: `sb-cloud pull {from}--to {d}`")
+                let (d, pull) = (dir.display(), pull_cmd(from.as_deref(), &dir_word(dir)));
+                write!(f, "{d} was synced here before, without any files then, and is gone, and HEAD has files there: nothing was done. {MOUNT}. \
+                    Only if the folder itself was removed: `{pull}` makes it anew with HEAD's files")
             }
             NoFiles::GoneAbove { dir, path } => write!(f, "{0}, which {1} is in, was synced here before and is gone: it isn't made on the way, and \
-                nothing was done. If its disk isn't mounted, mount it. If you removed it, choose another place", dir.display(), path.display()),
+                nothing was done. If its disk isn't mounted, mount it and run the same command again. If you removed it, choose another place", dir.display(), path.display()),
             NoFiles::GoneNoBase(d) => write!(f, "{0} was synced here before and is gone, and HEAD has files. The version it last \
                 matched isn't known any more (it was removed from the volume's history, say), so neither is which files were its: \
-                nothing was done. If its disk isn't mounted, mount it. To get the files back: `sb-cloud pull --to {0}`; then what \
-                isn't wanted can be deleted there, and the folder synced", d.display()),
-            NoFiles::GoneAside(d) => write!(f, "the last pull into {0} didn't finish, and {0} is gone now, and HEAD has files: nothing was done. If \
-                its disk isn't mounted, mount it. If you removed the folder, or to have it anew: `sb-cloud pull --to {0}`", d.display()),
+                nothing was done. {MOUNT}. Only if the folder itself was removed: `{1}` makes it anew with HEAD's files; then what \
+                isn't wanted can be deleted there, and the folder synced", d.display(), pull_cmd(None, &dir_word(d))),
+            NoFiles::GoneAside(d) => write!(f, "the last pull into {0} didn't finish, and {0} is gone now, and HEAD has files: nothing was done. {MOUNT}. \
+                Only if the folder itself was removed: `{1}` makes it anew with HEAD's files", d.display(), pull_cmd(None, &dir_word(d))),
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
             NoFiles::EmptyNoBase { dir, from } => {
-                let (d, from) = (dir.display(), from.as_ref().map(|p| format!("{p} ")).unwrap_or_default());
+                let (d, pull) = (dir.display(), pull_cmd(from.as_deref(), &dir_word(dir)));
                 write!(f, "{d} was synced here before and is empty, and HEAD has files there. Which version it last matched isn't \
-                    known for sure, so neither is which files were its: nothing was done (--fail-on-empty). If its disk isn't mounted, \
-                    mount it. To get the files back there: `sb-cloud pull {from}--to {d}`")
+                    known for sure, so neither is which files were its: nothing was done (--fail-on-empty). {MOUNT}. \
+                    Only if this is the folder itself, and its files are gone: `{pull}` gets HEAD's files back there")
             }
             NoFiles::EmptyNoted { dir, note, why } => write!(f, "{} is empty, and what an earlier push from there noted ({}) {why}, so whether this is \
-                the folder that was pushed can't be told: nothing was done (--fail-on-empty). If its disk isn't mounted, mount it", dir.display(), note.display()),
+                the folder that was pushed can't be told: nothing was done (--fail-on-empty). If its disk isn't mounted, mount it and run the same command again", dir.display(), note.display()),
             NoFiles::Swapped(d) => write!(f, "{0} was replaced meanwhile by an empty folder, which isn't recorded as synced \
-                (--fail-on-empty). If its disk isn't mounted any more, mount it, then sync: until then, `sync {0}` without \
-                --fail-on-empty can take all its files as deleted", d.display()),
+                (--fail-on-empty). If its disk isn't mounted any more, mount it, then sync: until then, `{1}` without \
+                --fail-on-empty can take all its files as deleted", d.display(), dir_cmd("sync", d)),
         }
     }
 }
@@ -6196,6 +6341,10 @@ fn check_place(s: &Session, dir: &Path, prefix: Option<&str>, base: Option<&str>
         return Ok(false);
     }
     let Some(head) = &s.head()?.head else { return Ok(false) };
+    // (a file there: a pull, which the other refusal names, would bring that)
+    if prefix.and_then(|p| head_lacks(s, p)).is_some_and(|l| l.at.as_deref() == Some(l.p)) {
+        return Err(NoFiles::Empty(dir.to_path_buf()).into());
+    }
     let root = prefix.map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
     if with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) {
         return Err(NoFiles::EmptyNoBase { dir: dir.to_path_buf(), from: prefix.map(String::from) }.into());
@@ -6244,7 +6393,7 @@ fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
     }
     let f = load_state_checked(s.c)?.remove(&*path.to_string_lossy());
     // (a sub-path's folder whose last pull didn't finish: that is said, not that its files are gone)
-    sparse_of(s.c, path)?;
+    sparse_of(s, path)?;
     let Some(head) = &s.head()?.head else { return Ok(None) };
     let root = f.as_ref().and_then(|f| f.prefix.as_ref()).map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
     if !with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) {
@@ -6313,23 +6462,40 @@ fn has_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, ro
 /// A sub-path folder's prefix and the snapshot its subtree last matched, when `dir` is one whose pull finished (see
 /// [`FolderState::prefix_base`]); None for any other folder. A sub-path folder whose pull didn't finish, or whose state
 /// an older CLI rewrote (the sentinel base alone), is refused: nothing shows what it last matched.
-fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
-    let Some(f) = load_state_checked(c)?.get(&dir.to_string_lossy().to_string()).filter(|f| is_partial(f)).cloned() else {
+fn sparse_of(s: &Session, dir: &Path) -> Result<Option<(String, String)>> {
+    let Some(f) = load_state_checked(s.c)?.get(&dir.to_string_lossy().to_string()).filter(|f| is_partial(f)).cloned() else {
         return Ok(None);
     };
+    // (the disk first, as in `NoFiles`: its changes can't be seen while it is away)
+    let away = if !dir.exists() { Some("is gone") } else if is_empty(dir) { Some("is empty") } else { None };
+    let disk = away.map_or(String::new(), |now| format!(". It {now} now. If its disk isn't mounted, mount it and run the same command again, and nothing else"));
     match (f.prefix, f.prefix_base) {
         (Some(p), Some(b)) => Ok(Some((p, b))),
-        (p, _) => {
-            let p = p.map(|p| format!("/{p}")).unwrap_or_else(|| "a sub-path".into());
+        (Some(p), None) => {
+            let what = format!("{} holds only /{p} of the volume, and its pull didn't finish (or a CLI before this one changed its state), so nothing \
+                                shows what it last matched", dir.display());
+            if let Some(l) = head_lacks(s, &p) {
+                bail!("{what}{disk}. {}. Nothing was changed. {}", l.is(), l.way_on(dir, None));
+            }
+            if let Some(now) = away {
+                bail!("{what}. It {now} now, and nothing was done. {MOUNT}. Only if the folder itself was removed, or emptied: `{}` gets HEAD's files",
+                    pull_cmd(Some(&p), &dir_word(dir)));
+            }
             bail!(
-                "{} holds only {p} of the volume, and its pull didn't finish (or a CLI before this one changed its \
-                 state), so nothing shows what it last matched. If you changed nothing in it since, pull it again: `sb-cloud pull {1} \
-                 --to {0}`. That puts HEAD's files over those that differ, so if you did change something, pull into a new folder \
-                 (`sb-cloud pull {1} --to NEW`), compare the two, copy there the files you changed or added here (one that \
-                 differs in HEAD too: put both changes together by hand), and go on in the new one",
-                dir.display(), p.trim_start_matches('/')
+                "{what}. If nothing there has a change of yours that isn't pushed (edited, added or deleted), whenever you made it, pull it again: `{}`. \
+                 That puts HEAD's files over those that differ and brings back the deleted ones, so if something has, or you aren't sure, pull into a new \
+                 folder (`{}`), compare the two, copy there the files you changed or added here (one that differs in HEAD too: put both changes together \
+                 by hand), delete there what you deleted here, and go on in the new one",
+                pull_cmd(Some(&p), &dir_word(dir)), pull_cmd(Some(&p), &dir_word(&beside(dir, "NEW")))
             )
         }
+        (None, _) => bail!(
+            "{} holds only a sub-path of the volume, and its pull didn't finish (or a CLI before this one changed its state), so nothing shows \
+             which path that is, nor what it last matched{disk}. All its files belong under that one path, not at the volume's root. Pull the whole volume \
+             into a new folder (`{}`), find the folder in it that this one was pulled from, compare the two, copy into that one (not into the new \
+             folder's root) the files you changed or added here (one that differs in HEAD too: put both changes together by hand), and go on in the new one",
+            dir.display(), pull_cmd(None, &dir_word(&beside(dir, "NEW")))
+        ),
     }
 }
 
@@ -6465,8 +6631,8 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
         // (one that couldn't be read isn't one HEAD lacks)
         match node_at(repo, &hsnap, &path)? {
             Some(n) if i < names.len() && !n.is_dir() => {
-                bail!("/{at} is not a directory in HEAD (someone replaced it), so /{prefix} can't go there; nothing was changed. \
-                       Take HEAD's version with `sb-cloud pull {prefix} --to DIR --delete`, or move it aside first")
+                let l = Lacks { p: prefix, at: Some(at), top: names[..i - 1].join("/") };
+                bail!("{}, so /{prefix} can't go there; nothing was changed. {}", l.is(), l.way_on(dir, None))
             }
             Some(_) if i < names.len() => continue,
             _ => {
@@ -6760,13 +6926,14 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
             return Ok(Err(Stale(StaleReason::Moved, format!(
                 "someone changed /{prefix} since {} last matched it: HEAD is {} (generation {}, from {}), and its /{prefix} isn't the one in {}. The folder can't be \
                  synced any more: an earlier command wrote into it, and its disk didn't say that it has all of that. Nothing was changed. {} {FORCE}",
-                dir.display(), short(&head.snapshot), head.generation, head.host, short(pb), new_folder(Some(prefix))))));
+                dir.display(), short(&head.snapshot), head.generation, head.host, short(pb),
+                head_lacks(s, prefix).map_or_else(|| new_folder(Some(prefix)), |l| format!("{}. {}", l.is(), l.way_on(dir, Some(pb))))))));
         }
         return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone changed /{prefix} since {} last matched it: HEAD is {} (generation {}, from {}), and its /{prefix} \
-             isn't the one in {}.\n  run `sb-cloud sync {}` to take their changes, or `sb-cloud push {} --force` to \
+             isn't the one in {}.\n  run `{}` to take their changes, or `{} --force` to \
              replace /{prefix} with yours (only /{prefix}; theirs stay in history).",
-            dir.display(), short(&head.snapshot), head.generation, head.host, short(pb), dir.display(), dir.display()))));
+            dir.display(), short(&head.snapshot), head.generation, head.host, short(pb), dir_cmd("sync", dir), dir_cmd("push", dir)))));
     }
     if let Some((false, _, _)) = theirs {
         out.say(format!("/{prefix} is not a directory in HEAD {} (someone replaced it): {} replaces it with the folder; \
@@ -6908,10 +7075,12 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     if let Some((false, _, _)) = theirs {
         return Ok(Err(Both(None, format!(
             "/{prefix} is no longer a directory in HEAD {} (generation {}): someone replaced it, so {} can't follow it, \
-             and nothing was changed. `sb-cloud push {} --force` puts the folder back at /{prefix} (the other version \
+             and nothing was changed.{} `{} --force` puts the folder back at /{prefix} (the other version \
              stays in history); or pull /{prefix} somewhere else to look at it.",
-            short(&head.snapshot), head.generation, dir.display(), dir.display()))));
+            short(&head.snapshot), head.generation, dir.display(), empty_now(dir), dir_cmd("push", dir)))));
     }
+    // (a file above it: a push with --force couldn't put it back there either)
+    let lacks = if theirs.is_none() { with_trees!(s, r => lacks(r, &snapshot(r, &head.snapshot)?, prefix)?) } else { None };
     // (before it is compared, as in `sync_held`)
     if !plan && theirs != mine {
         s.writing(dir, true)?;
@@ -6937,20 +7106,29 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
             sparse_push(s, dir, Some(here).filter(|_| !plan), prefix, pb, plan, false, hash, out)??;
             Ok(Ok(()))
         }
+        (_, true) if lacks.as_ref().is_some_and(|l| l.at.is_some()) => {
+            let l = lacks.unwrap();
+            Ok(Err(Both(None, format!("{} (HEAD {}, generation {}), so {} can't follow it, and nothing was changed.{} If you don't need its files any more, \
+                remove the folder. {}", l.is(), short(&head.snapshot), head.generation, dir.display(), empty_now(dir), l.way_on(dir, Some(pb))))))
+        }
+        (true, true) if theirs.is_none() => Ok(Err(Both(None, format!(
+            "/{prefix} is gone from HEAD {} (generation {}), and {} has changes of its own, so nothing was changed.{} `{} --force` puts the folder back at /{prefix} \
+             as it is here. If you don't need it any more, remove the folder. The version that it last matched has /{prefix} without your changes: `{} --rev {}` pulls it into a new folder",
+            short(&head.snapshot), head.generation, dir.display(), empty_now(dir), dir_cmd("push", dir), pull_cmd(Some(prefix), &dir_word(&beside(dir, "OLD"))), short(pb))))),
         (false, true) => {
             if theirs.is_none() {
                 return Ok(Err(Both(None, format!(
-                    "/{prefix} is gone from HEAD {} (generation {}), and {} has no changes of its own. Keep it with \
-                     `sb-cloud push {} --force`, or remove the folder.", short(&head.snapshot), head.generation, dir.display(), dir.display()))));
+                    "/{prefix} is gone from HEAD {} (generation {}), and {} has no changes of its own.{} Keep it with \
+                     `{} --force`, or remove the folder.", short(&head.snapshot), head.generation, dir.display(), empty_now(dir), dir_cmd("push", dir)))));
             }
             out.say(format!("/{prefix} changed in HEAD {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
             pull_fresh(s, Some(prefix), Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), true, out)?;
             Ok(Ok(()))
         }
         (true, true) => Ok(Err(Both(None, format!(
-            "both changed /{prefix}: {} and HEAD {} (generation {}). Merging within a sub-path isn't supported yet; choose \
-             `sb-cloud pull {prefix} --to {} --delete` (take HEAD's; into a new folder where that is refused), or `sb-cloud push {} --force` (take yours; theirs \
-             stay in history).", dir.display(), short(&head.snapshot), head.generation, dir.display(), dir.display())))),
+            "both changed /{prefix}: {} and HEAD {} (generation {}).{} Merging within a sub-path isn't supported yet; choose \
+             `{} --delete` (take HEAD's: your changes here are lost, and files that it doesn't have are removed; into a new folder where that is refused), or `{} --force` (take yours; theirs \
+             stay in history).", dir.display(), short(&head.snapshot), head.generation, empty_now(dir), pull_cmd(Some(prefix), &dir_word(dir)), dir_cmd("push", dir))))),
     }
 }
 
@@ -6966,7 +7144,7 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _, _)) = theirs {
         say_err(&format!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
-                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display()));
+                   sync refuses. `{} --force` puts the folder back.", dir.display(), dir_cmd("push", dir)));
         out.put("error", "not-a-directory");
         out.put("prefix", prefix);
         out.put("base", pb);
@@ -7004,7 +7182,7 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
 fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     let shown = target.display();
-    let pull_dir = if dir.is_empty() { "sb-cloud pull --to DIR".to_string() } else { format!("sb-cloud pull {dir} --to DIR") };
+    let pull_dir = pull_cmd(Some(dir), "DIR");
     // (a target written as a directory, `Live/` or `.`, names a directory whether or not it exists: one that doesn't
     //  would be made to hold the file, with no state)
     let as_dir = target.as_os_str().as_encoded_bytes().ends_with(b"/") || target.file_name().is_none();
@@ -7758,10 +7936,11 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             Some(f.base.clone()).filter(|_| !is_partial(f))
         }.filter(|b| !b.is_empty() && b != NO_BASE);
         let holder = canon.ancestors()
-            .find_map(|p| states.get(&p.to_string_lossy().to_string()).and_then(|f| based(f)).map(|b| (p.to_path_buf(), b)));
-        if let Some((at, b)) = holder.filter(|_| has_files) {
+            .find_map(|p| states.get(&p.to_string_lossy().to_string()).and_then(|f| Some((p.to_path_buf(), f.prefix.clone(), based(f)?))));
+        if let Some((at, prefix, b)) = holder.filter(|_| has_files) {
             if base_unusable(s, repo, &b)? {
-                return Err(base_not_in_head(&at, &b, &h.snapshot));
+                let prefix = prefix.as_deref().filter(|p| !p.is_empty());
+                return Err(base_not_in_head(&at, prefix, prefix.and_then(|p| head_lacks(s, p)).as_ref(), &b, &h.snapshot));
             }
         }
         if delete && has_files && node.is_dir() {
@@ -8104,9 +8283,10 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     if !deletes && recorded(s.c, &path)? {
         let sub = load_state_checked(s.c)?.remove(&*path.to_string_lossy()).and_then(|f| f.prefix);
         if let (Some(h), Some(p)) = (&head, &sub) {
-            if !with_trees!(s, r => subtree_at(r, &h.snapshot, &format!("{VOL}/{p}"))?).is_some_and(|t| t.0) {
-                return Ok(Err(Both(None, format!("{} is gone, and HEAD {} (generation {}) has no folder /{p}: there is nothing to sync, \
-                    and nothing was changed.", path.display(), short(&h.snapshot), h.generation))));
+            if let Some(l) = with_trees!(s, r => lacks(r, &snapshot(r, &h.snapshot)?, p)?) {
+                return Ok(Err(Both(None, format!("{} is gone, and {} (HEAD {}, generation {}): there is nothing to sync, and nothing was changed. If its disk \
+                    isn't mounted, mount it and run the same command again, which then says how to go on with the files there.",
+                    path.display(), l.is(), short(&h.snapshot), h.generation))));
             }
         }
         let has = head.as_ref().map_or_else(|| "the volume has no version".into(), |h| format!("HEAD {} (generation {}) has no files there", short(&h.snapshot), h.generation));
@@ -8165,7 +8345,7 @@ fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) ->
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     trusted(s.c, &dir)?;
     settle(s, &dir, !plan, false)?;
-    if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
+    if let Some((prefix, pb)) = sparse_of(s, &dir)? {
         return sparse_sync(s, &dir, &prefix, &pb, plan, hash, out);
     }
     whole_folder(s.c, &dir)?;
@@ -8211,7 +8391,7 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     //  before anything is read or written)
     if let Some(b) = base.as_deref().filter(|_| !empty) {
         if base_outside_head(s, b)? {
-            return Err(base_not_in_head(dir, b, &head.snapshot));
+            return Err(base_not_in_head(dir, None, None, b, &head.snapshot));
         }
     }
     let clean = match &base {
@@ -8279,7 +8459,7 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
                 if restarted { ". The machine was started anew since, or that can't be told: files there can be old, empty or gone" } else { "" }));
             out.put("not_on_disk", serde_json::json!({"restarted_since_mark": restarted}));
         }
-        if let Some((prefix, pb)) = sparse_of(s.c, &d)? {
+        if let Some((prefix, pb)) = sparse_of(s, &d)? {
             return sparse_status(s, &d, &prefix, &pb, hash, out);
         }
         whole_folder(s.c, &d)?;
@@ -9027,7 +9207,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     trash_update(&s.op, |t| t.push(entry.clone()))?;
     let r = commit_tree(s, repo, tree, "rm", None, out)?;
     match &r {
-        Ok(_) => out.say(format!("in the Trash: /{rel} (sb-cloud restore {rel})")),
+        Ok(_) => out.say(format!("in the Trash: /{rel} ({})", cmd("restore", &path_word(&rel)))),
         Err(_) => {
             let _ = trash_update(&s.op, |t| t.retain(|e| !(e.path == entry.path && e.snapshot == entry.snapshot && e.time == entry.time)));
         }
@@ -9122,9 +9302,9 @@ fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, 
     if !marked {
         settle(s, &dir, !plan, false)?;
     }
-    if sparse_of(s.c, &dir)?.is_some() {
-        bail!("{} holds only part of the volume; merging within a sub-path isn't supported yet. Choose `sb-cloud sync {}`                (when only one side changed), or `sb-cloud push {} --force` (take yours; theirs stay in history).",
-              dir.display(), dir.display(), dir.display());
+    if sparse_of(s, &dir)?.is_some() {
+        bail!("{} holds only part of the volume; merging within a sub-path isn't supported yet. Choose `{}` (when only one side changed), or `{} --force` \
+               (take yours; theirs stay in history).", dir.display(), dir_cmd("sync", &dir), dir_cmd("push", &dir));
     }
     whole_folder(s.c, &dir)?;
     // (the folder this backs up, until the merge is in it and recorded)
@@ -9151,7 +9331,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     //  it, by a repair or by hand, and only what HEAD names is read. Refused before anything is written)
     if let Some(b) = base.as_deref() {
         if base_outside_head(s, b)? {
-            return Err(base_not_in_head(dir, b, &head.snapshot));
+            return Err(base_not_in_head(dir, None, None, b, &head.snapshot));
         }
     }
     // (HEAD's snapshot is theirs in the merge: a failed push's would count the files it couldn't read as deleted by
@@ -9202,9 +9382,9 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
             }).collect();
             out.put("conflicts", &paths);
             return Ok(Err(MergeStop::Conflicts(format!(
-                "both changed, and the merge has {} conflict(s):\n    {}\n  choose: `sb-cloud push {} --keep-both` (keep both versions of each), \
-                 `sb-cloud pull --to {} --delete` (take HEAD; into a new folder where that is refused), or `sb-cloud push {} --force` (take yours).",
-                paths.len(), paths.join("\n    "), dir.display(), dir.display(), dir.display()))));
+                "both changed, and the merge has {} conflict(s):\n    {}\n {} choose: `{push} --keep-both` (keep both versions of each), \
+                 `{} --delete` (take HEAD: your changes here are lost, and files that it doesn't have are removed; into a new folder where that is refused), or `{push} --force` (take yours).",
+                paths.len(), paths.join("\n    "), empty_now(dir), pull_cmd(None, &dir_word(dir)), push = dir_cmd("push", dir)))));
         }
     }
     let (merged, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, false).map_err(|e| said!(e, "merge: {e}"))?;
@@ -9269,20 +9449,20 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
         Err(e) => {
             still_there(s.c, here, "", None, "after-compare").with_context(|| format!("{}, but the folder couldn't be compared with it ({e:#})", merged_yet()))?;
             return Err(e.context(format!("{}, but {} couldn't be compared with it, so nothing in it was overwritten; its base is \
-                now your backup. Run `sb-cloud sync {}` to merge the rest", merged_yet(), dir.display(), dir.display())));
+                now your backup. Run `{}` to merge the rest", merged_yet(), dir.display(), dir_cmd("sync", dir))));
         }
     };
     if changed {
         still_there(s.c, here, "", None, "after-compare").with_context(merged_yet)?;
         return Ok(Err(MergeStop::Stale(Stale(StaleReason::Other, format!(
             "{}, but {} changed while it was merged, so nothing in it was overwritten. \
-             Run `sb-cloud sync {}` again to merge the rest.", merged_yet(), dir.display(), dir.display())))));
+             Run `{}` again to merge the rest.", merged_yet(), dir.display(), dir_cmd("sync", dir))))));
     }
     test_pause("SBCLOUD_TEST_PAUSE_COMPARED");
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
     s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, here, &mut o2)).map_err(|e| {
-        let then = if e.is::<NotOnDisk>() { String::new() } else { format!("; run `sb-cloud sync {}`", dir.display()) };
+        let then = if e.is::<NotOnDisk>() { String::new() } else { format!("; run `{}`", dir_cmd("sync", dir)) };
         e.context(format!("{}, but restoring it into {} failed{then}", merged_yet(), dir.display()))
     })?;
     for key in ["not_set", "devices_left_out"] {
@@ -10498,7 +10678,7 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         let d = if d.is_empty() { "." } else { d };
         let d = std::fs::canonicalize(d).at("can't look at", Path::new(d))?;
         settle(s, &d, false, false)?;
-        let id = match sparse_of(s.c, &d)? {
+        let id = match sparse_of(s, &d)? {
             Some((_, pb)) => pb,
             None => base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()))?,
         };
@@ -10545,7 +10725,7 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
 fn base_here(s: &Session) -> Result<Option<String>> {
     let Ok(d) = std::fs::canonicalize(".") else { return Ok(None) };
     settle(s, &d, false, false)?;
-    let Some(id) = sparse_of(s.c, &d)?.map(|(_, pb)| pb).or_else(|| base_of(s.c, &d)) else { return Ok(None) };
+    let Some(id) = sparse_of(s, &d)?.map(|(_, pb)| pb).or_else(|| base_of(s.c, &d)) else { return Ok(None) };
     if id != NO_BASE && (s.forgotten()?.contains(&id) || !repair::snapshot_exists(s, &id)?) {
         return Ok(None);
     }
@@ -11078,6 +11258,67 @@ mod path_tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"\xff\xfe\xfd\x00"), "//79AA==");
+    }
+
+    /// How the names in a command that a message advises are quoted (rows spp9 and spp10 have a shell read some of them back).
+    #[cfg(unix)]
+    #[test]
+    fn advised_names_are_quoted_for_a_shell() {
+        use std::os::unix::ffi::OsStrExt;
+        for (name, shown) in [("d", "d"), ("a/b-c_1.txt", "a/b-c_1.txt"), ("--delete", "--delete"), ("my folder", "'my folder'"), ("it's", r"'it'\''s'"), ("a\"b", "'a\"b'"),
+            ("$(echo no)", "'$(echo no)'"), ("`echo no`", "'`echo no`'"), ("$HOME", "'$HOME'"), (r"a\b", r"'a\b'"), ("a;b&c|d", "'a;b&c|d'"), ("~", "'~'"), ("*", "'*'"), ("#x", "'#x'"),
+            ("!x", "'!x'"), ("=ls", "'=ls'"), ("", "''"), ("é ü", "'é ü'"), ("a\nb", r"$'a\012b'"), ("a\tb'c\\d", r"$'a\011b\'c\\d'"), ("\u{1b}[31m7", r"$'\033[31m7'"), ("é\n", r"$'\303\251\012'")] {
+            assert_eq!(word(name.as_ref()), shown);
+        }
+        assert_eq!(path_word("--delete"), "/--delete");
+        assert_eq!(path_word("a b"), "'/a b'");
+        let raw = std::ffi::OsStr::from_bytes(b"a\xff'\x017");
+        assert_eq!(word(raw), r"$'a\377\'\0017'");
+        assert_eq!(dir_cmd("push", Path::new("-x")), "sb-cloud push ./-x");
+        assert_eq!(dir_cmd("sync", Path::new("/h/my folder")), "sb-cloud sync '/h/my folder'");
+        assert_eq!(pull_cmd(Some("--delete"), "NEW"), "sb-cloud pull /--delete --to NEW");
+        assert_eq!(pull_cmd(Some(""), "DIR"), "sb-cloud pull --to DIR");
+        assert_eq!(pull_cmd(None, &dir_word(Path::new("/h/it's"))), r"sb-cloud pull --to '/h/it'\''s'");
+    }
+
+    /// The place for a new folder that a message names isn't there, and is beside the folder, not in it.
+    #[test]
+    fn advised_places_are_free() {
+        let d = std::env::temp_dir().join(format!("sbc-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("OLD/d")).unwrap();
+        assert_eq!(beside(&d.join("S"), "NEW"), d.join("NEW"));
+        assert_eq!(beside(&d.join("OLD"), "OLD"), d.join("OLD-2"));
+        std::fs::write(d.join("OLD-2"), "").unwrap();
+        assert_eq!(beside(&d.join("OLD"), "OLD"), d.join("OLD-3"));
+        assert_eq!(beside(Path::new("/"), "NEW"), free(Path::new("/"), "NEW"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// No other text puts a name into a command by itself.
+    #[test]
+    fn advised_commands_are_made_in_one_place() {
+        use clap::CommandFactory;
+        let verbs: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).chain(["{verb}".into()]).collect();
+        let mut found = vec![];
+        for src in [include_str!("main.rs"), include_str!("index.rs"), include_str!("keyring.rs"), include_str!("limit.rs"), include_str!("marker.rs"), include_str!("progress.rs"),
+            include_str!("prune.rs"), include_str!("refusal.rs"), include_str!("repair.rs"), include_str!("retention.rs")] {
+            // (a text goes on in the next line after a backslash)
+            let mut text = String::new();
+            for line in src.lines() {
+                match line.strip_suffix('\\') {
+                    Some(l) => text.push_str(if text.ends_with('\n') || text.is_empty() { l } else { l.trim_start() }),
+                    None => { text.push_str(if text.ends_with('\n') || text.is_empty() { line } else { line.trim_start() }); text.push('\n'); }
+                }
+            }
+            for (at, _) in text.match_indices("sb-cloud ").map(|(i, m)| (i + m.len(), m)).chain(text.match_indices('`').map(|(i, m)| (i + 1, m))) {
+                let cmd = text[at..].split(['`', '"', '\n']).next().unwrap();
+                if cmd.contains('{') && verbs.iter().any(|v| cmd.strip_prefix(v.as_str()).is_some_and(|r| r.starts_with([' ', '{']))) {
+                    found.push(cmd.to_string());
+                }
+            }
+        }
+        assert_eq!(found, ["{verb} {name}", "pull {path}--to {to}"]);
     }
 
     #[test]
@@ -11867,7 +12108,7 @@ mod repo_tests {
         assert!(!root_outside_index(&at_s1, &sn(&at_s1, &s1)).unwrap(), "HEAD's own snapshot is inside its list");
         assert!(root_outside_index(&at_s1, &sn(&at_s1, &s2)).unwrap(), "a base pushed after the list was taken is outside it (the fork's error text pinned)");
         assert!(!root_outside_index(&v.repo(), &sn(&v.repo(), &s2)).unwrap(), "with every index file loaded it is inside");
-        let e = base_not_in_head(&dir, &s2, &s1);
+        let e = base_not_in_head(&dir, None, None, &s2, &s1);
         let stop = e.downcast_ref::<prune::Stop>().expect("a classed stop");
         assert_eq!(stop.class, "base-not-in-head");
         let m = e.to_string();

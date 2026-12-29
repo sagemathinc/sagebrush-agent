@@ -215,7 +215,11 @@ removed from the history meanwhile (`forget`), when another volume was pulled in
 folders in `~/.sb-cloud` can't be read. `pull` and `push --force` don't go by what the folder last matched, so they go on. To `pull --delete` such
 a folder counts as synced, also as another volume's.
 A push that couldn't record what it had pushed is done all the same: exit 0, a warning, and `record_pending` in
-`--json`. Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
+`--json`. That is also so when the storage failed just then, and `sb-cloud` couldn't make sure that the version stays there for this folder: the
+next command does that again. (A push that finds nothing new writes such a note too, if the folder's record names another version.) When that fails at the
+next push as well, and that one isn't known to have moved HEAD, the folder has no base: the version in its record is older than what it had pushed, and a sync by it could
+take out again what others have put back since. A push is stale then (exit 3), and a `sync` merges two-way. (A path's folder can't be pushed or synced then, exit 1. Pull the path into a new folder, compare the two, and copy there what only the old one has: a `pull` into the old one would put HEAD's files over those changed there since.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
+pushed: until it is recorded itself it counts as never synced there, so a push of it is stale and a sync merges two-way. (So does an empty folder there, but for a command with `--fail-on-empty`.) Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
 with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).
 
 **Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
@@ -299,7 +303,11 @@ is, not filled (on Windows it always is).
 
 An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
 `--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also
-when it becomes empty while it is read: use that where an empty folder can be a disk that isn't mounted. A folder with
+when it becomes empty while it is read: use that where an empty folder can be a disk that isn't mounted. Nor does `sync` or `push --keep-both` fill it then when
+the folder was synced here and has no base (see above), or its first pull was cut off: which files were its isn't known. Nor when what an earlier push noted can't be read. If HEAD has no files either, there is nothing to do, and the
+empty one isn't recorded in its place. Somebody who has emptied such a folder, or whose first pull into a new one was killed
+before its first file, leaves the option out: a `sync` then brings HEAD's files back (so does
+`pull --to`), and `push --force` takes them out of HEAD. A folder with
 anything in it, one stray file too, isn't empty; and a folder that had no files
 when it was last synced, or whose files are gone from HEAD too, deletes nothing and syncs as usual. The versions before keep their files either way.
 
@@ -748,8 +756,10 @@ child was deleted earlier, so no stored line from the visible history reaches it
 within those 24 hours, whoever can write the volume's storage can put back a mark it read, and a base, for a snapshot
 that run tombstoned; that includes putting back a mark a later squash, purge or `--immediate` retired. A pull or sync registers its base, then reads the
 forgotten list, then checks that the snapshot's file exists; if any of that fails, or the snapshot is forgotten or
-gone, the folder records **no base** and warns. Its next sync then merges two-way: a change of its own alone goes
-through, and a path that differs on both sides stops with the usual conflict status (exit 4). So a folder never relies
+gone, the folder records **no base** and warns; `--json` has `no_base` then, with `error` `removed` (forgotten or gone) or `unchecked` (any
+other failure) and `why`. Its next sync then merges two-way: a change of its own alone goes
+through, and a path that differs on both sides stops with the usual conflict status (exit 4). A `push` of it is stale (exit 3) until then.
+(After a push the folder hasn't changed, so an `unchecked` one is noted instead, and the next command does it: see `record_pending` above.) So a folder never relies
 on a base a forget removed; it may lose the base and merge two-way instead.
 
 Each names its volume (`NAME`, which must match

@@ -5624,7 +5624,6 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  fork's archive takes none): files a pull wrote may be read again)
     let paths = source.paths();
     let walk_checked = std::cell::Cell::new(false);
-    let walked = if plan { "SBCLOUD_TEST_PAUSE_DRY_WALKED" } else { "SBCLOUD_TEST_PAUSE_WALKED" };
     let wrapped = |snap: SnapshotFile, keep: &Skips| -> Result<rustic_core::RusticResult<SnapshotFile>> {
         walk_checked.set(true);
         let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
@@ -5632,7 +5631,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         // (the same node the fork makes for the volume's root when an entry below needs it)
         let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
             rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
-        let src = KeepSkipped { inner: local, dir: dir.to_path_buf(), root: paths[0].clone(), root_node, watch, walked, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
+        let src = KeepSkipped { inner: local, dir: dir.to_path_buf(), root: paths[0].clone(), root_node, watch, plan, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
         Ok(repo.archive(&opts, &src, snap, &paths))
     };
     progress::collect_start(dir, root);
@@ -5668,7 +5667,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  the snapshot is whole, whatever became of the folder since. Else: here, and the snapshot of the path with the
     //  local index is removed where storage allows, or left as that of a push that lost the race for HEAD is)
     if r.is_err() || !walk_checked.get() {
-        test_pause(walked);
+        walk_ended(plan);
         if let Some(lost) = lost(dir, watch) {
             if let (Ok(r), false) = (&r, plan) {
                 let _ = repo.delete_snapshots(&[r.id]);
@@ -6029,7 +6028,7 @@ struct KeepSkipped {
     /// See [`lost`].
     watch: bool,
     /// Tests only: the pause at the end of the walk
-    walked: &'static str,
+    plan: bool,
     skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
 }
 
@@ -6198,9 +6197,9 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
 
 impl KeepSkipped {
     fn lost(&self) -> Box<dyn Fn() -> Option<NoFiles> + Send> {
-        let (dir, watch, walked) = (self.dir.clone(), self.watch, self.walked);
+        let (dir, watch, plan) = (self.dir.clone(), self.watch, self.plan);
         Box::new(move || {
-            test_pause(walked);
+            walk_ended(plan);
             lost(&dir, watch)
         })
     }
@@ -10240,6 +10239,15 @@ struct TrashEntry {
     snapshot: String,
     time: u64,
     host: String,
+}
+
+/// The folder's walk is at its end. (Each name where [`test_pause`] is called: a release build keeps one that is chosen before)
+fn walk_ended(plan: bool) {
+    if plan {
+        test_pause("SBCLOUD_TEST_PAUSE_DRY_WALKED");
+    } else {
+        test_pause("SBCLOUD_TEST_PAUSE_WALKED");
+    }
 }
 
 /// Tests only (tests/codex-final.sh; hooks build): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s)

@@ -29,17 +29,12 @@ expect 0 $B cat sub/big.bin --range 100:116; [ "$(cat out.txt | od -An -tx1)" = 
 expect 0 $B ls -r; grep -q "sub/big.bin" out.txt || fail "ls -r"
 expect 0 $B log; [ "$(wc -l < out.txt)" -ge 3 ] || fail "log too short"
 # two racing pushes from one base: exactly one wins, the other exits 3 (CAS)
-echo x > A/r1; cp -r A C; set_base_c() { python3 - "$@" <<'PY'
-import json,os,sys
-p=os.path.expanduser("~/.sb-cloud/%s.json"%os.environ["SBCLOUD_NAME"]); st=json.load(open(p))
-st[os.path.realpath("C")]=st[os.path.realpath("A")]; json.dump(st,open(p,"w"))
-PY
-}; set_base_c; echo y > C/r2
+expect 0 $B pull --to C; echo x > A/r1; echo y > C/r2
 ( $B push A >/dev/null 2>&1; echo $? > rcA ) & ( $B push C >/dev/null 2>&1; echo $? > rcC ) & wait
 [ "$(sort rcA rcC | tr '\n' ' ')" = "0 3 " ] || fail "racing pushes: $(cat rcA) $(cat rcC), wanted one 0 and one 3"
 # racy files (git's rule): a file recorded within the parent's scan tick is re-read; unchanged -> unmodified, changed -> changed
 mkdir -p R && echo future > R/fut.txt && touch -d "+1 hour" R/fut.txt && echo old > R/old.txt && touch -d "2 hours ago" R/old.txt
-expect 0 $B push R --force
+expect 0 $B push R --force --delete-from-head=99999
 chg() { $B --json status R "$@" | python3 -c 'import json,sys;print(json.load(sys.stdin)["vs_head"]["files_changed"])'; }
 [ "$(chg)" = 0 ] || fail "an unchanged racy file counted as changed"
 [ "$(chg --hash)" = 0 ] || fail "--hash counted unchanged files as changed"

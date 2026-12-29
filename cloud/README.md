@@ -38,7 +38,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | | |
 |---|---|
 | `init` | create the repository (idempotent) |
-| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip] [--fail-on-empty]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it. When DIR's tree and its record of too-large files equal HEAD's, nothing is committed: no snapshot, HEAD unchanged, exit 0, `--json` `unchanged: true` (a folder just restored from HEAD still differs in its ctimes and inodes, so its first push commits once). Unreadable and too-large files are listed (see below) |
+| `push DIR [--plan] [--force [--delete-from-head=N]] [--hash] [--skip-larger-than SIZE] [--fail-on-skip] [--fail-on-empty]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it. When DIR's tree and its record of too-large files equal HEAD's, nothing is committed: no snapshot, HEAD unchanged, exit 0, `--json` `unchanged: true` (a folder just restored from HEAD still differs in its ctimes and inodes, so its first push commits once). Unreadable and too-large files are listed (see below) |
 | `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused, and so is `--delete` with a single file into a folder, or into a folder that is synced with another path or with another volume, or into another path's place there, or when a synced folder with files lies in the target and that isn't its own place there: it would remove everything else there; the whole volume into a path's folder isn't refused: it makes that a whole one and removes its other files. A synced folder that was moved or copied by hand counts as never synced: don't use `pull --delete` into it. A target that is synced with two volumes goes by the volume of the command: `--delete` also removes what was never pushed to the other one. While another volume's list of synced folders in `~/.sb-cloud` can't be read, `--delete` into a folder with files is refused, and a plan says so, in `--json` as `would_refuse`); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
 | `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
@@ -52,7 +52,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
 | `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the version that HEAD named last and check it; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS. Lists the versions when a person has to choose (see below) |
 | `push DIR --last-save ID --disk-wait SECONDS` | the last push of a folder that is given up with its disk: what can't be written on this machine doesn't keep HEAD from moving (see below) |
-| `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
+| `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge. Not together with `--force`, which says something else (exit 2) |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
 | `prune NAME [--max-unused P] [--reclaim] [--apply]` | (the hub's) delete the data no kept snapshot needs; with `--reclaim`, also what pushes that stopped before publishing left, past the age bound |
 | `squash NAME [--prune] [--apply]` | (the hub's) keep only HEAD (and what `bases/` names); the Trash's entries go with the rest, and are listed |
@@ -139,7 +139,7 @@ change nothing. **Go on in a new folder,** on a disk that is all right. Until th
 files to HEAD, time and again, as long as nobody else has pushed (else exit 3, and `--keep-both` stops with `not-on-disk`: nothing is merged with
 such a folder). It ends with 0 then, and says with `not_recorded` that the folder isn't recorded as having that version. After a new start (or when
 that can't be told) a push stops with `not-on-disk` too, and so does everything when the mark is damaged. `--force` makes the folder's files HEAD
-as they are, in all these cases: it is for somebody who has looked at them. After a new start that counts for the pushes after it only once HEAD
+as they are, in all these cases: it is for somebody who has looked at them (and asks for `--delete-from-head=N` when files of HEAD aren't there, see below). After a new start that counts for the pushes after it only once HEAD
 has moved: one that is refused or killed before that, or just after, or that can't note it then (a warning says so), leaves the mark as it was, and
 the next push asks for `--force` once more. `status` says that a folder is marked, and `status --json` has
 `not_on_disk: {"restarted_since_mark": true | false}`.
@@ -163,7 +163,7 @@ A volume's first push stores its version before the disk is asked. When that pus
 its own; with any other one, or one that can't be read, it ends with exit 5 and `repair-head` is needed. So it is for a first push that was stopped
 between the two without a mark. Once `repair-head --apply` has made its version HEAD, `sb-cloud` may know that the folder had that version (the
 push was stopped after it had noted it): then the next `push` goes on. If it doesn't, `push` ends with exit 3: `push --force` makes the folder HEAD
-as it is, with what was changed and deleted in it since, and the older version stays in `log`; somebody else's HEAD that arrives while it runs isn't
+as it is, with what was changed in it since (with `--delete-from-head=N`, what was deleted too), and the older version stays in `log`; somebody else's HEAD that arrives while it runs isn't
 replaced (exit 3). `push --keep-both` merges instead, which brings back what was deleted in the folder since, and gives a file that was changed
 since HEAD's contents, with the folder's own beside it as `.conflict-...`; a `sync` stops at such a file with exit 4 and changes nothing.
 
@@ -215,7 +215,7 @@ uploads nothing. The next command in the folder goes by that note if HEAD is tha
 and has no other record by then. Else that push looks like somebody else's (exit 3, and a `sync` merges); so it does with a damaged note, and
 a warning says so. A command that would have to guess stops instead (exit 1), changes nothing, and says what to do: when versions were
 removed from the history meanwhile (`forget`), when another volume was pulled into the folder since, or when the note or another volume's list of
-folders in `~/.sb-cloud` can't be read. `pull` and `push --force` don't go by what the folder last matched, so they go on. To `pull --delete` such
+folders in `~/.sb-cloud` can't be read. `pull` and `push --force` don't go by what the folder last matched, so they go on (the push asks for `--delete-from-head=N` when files of HEAD aren't there, see below). To `pull --delete` such
 a folder counts as synced, also as another volume's.
 A push that couldn't record what it had pushed is done all the same: exit 0, a warning, and `record_pending` in
 `--json`. That is also so when the storage failed just then, and `sb-cloud` couldn't make sure that the version stays there for this folder: the
@@ -235,8 +235,8 @@ program needn't read the text:
   which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
   long for its upload alone says `age` every time, so a program should give up after a few tries. When this was the volume's first
   push, its version is stored and no HEAD names it, so the next command says exit 5: `repair-head` shows that version, and
-  `repair-head --apply --snapshot <id>` takes it; then `push` the folder, with `--force` when that says exit 3 (see `--last-save` above).
-  (If another first push won meanwhile, there is a HEAD, and the next push says what to do.)
+  `repair-head --apply --snapshot <id>` takes it; then `push` the folder, with `--force` when that says exit 3 (see `--last-save` above;
+  with `--delete-from-head=N` too, when it asks for that). (If another first push won meanwhile, there is a HEAD, and the next push says what to do.)
 - `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, HEAD
   couldn't be read again or its list of index files was written anew at every try, with no other version seen, or the folder changed
   while a merge was made (HEAD has the merge by then). Do as for `moved`.
@@ -270,7 +270,8 @@ merges it with HEAD, or stops (exit 4) at a file or folder that wasn't finished.
 the folder had files and HEAD has moved since it was last synced, files that were missing before still count as deleted: run the `pull`
 again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync`
 makes a folder inside one of the same volume that was synced here and is gone, since that would make the gone one too (exit 1, `folder-gone`): pull
-into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder
+into another place, or get that one back. Nor do they write files into a folder when one that lies in it was synced here and is gone, and HEAD has a folder at its place
+(`folder-gone` too, before anything is written): mount its disk, or, if you removed it, make it anew with `mkdir -p`, and run the same command again. While a pull writes there is no protection against other programs: don't change files in a folder
 that a pull is writing. It looks at each file just before it first writes to it: when that was saved since the pull compared it with the version, the pull leaves it
 as it is, ends with exit 1 and names it. A file that you save after that, while it is being written, can end as a mixture of both.
 
@@ -282,6 +283,35 @@ that was killed is in nobody's way. This holds on Linux and macOS, for pulls by 
 `~/.sb-cloud`), and between versions that have it: an older `sb-cloud` neither says that it is pulling nor looks. A single file that is
 pulled into a folder inside isn't looked at.
 
+**Which folder it is.** The record of a folder is for that folder, not for its path: at the end of each push and pull it gets the folder's
+inode number, the time it was made, and a random tag, which the folder has too, as the extended attribute `user.sb-cloud.<id>`. All three must be the same (on
+Linux; elsewhere the path alone counts). Anything else at that path is **another folder**: a disk mounted there, or its empty place without the disk, a copy
+or a folder made anew, an older state of the disk (a snapshot put back: each push gives a new tag), and one that an `sb-cloud` recorded that had no tags yet. What
+the record says it last matched doesn't count for another folder, and the record stays, for when the disk is back:
+
+- With files in it, it is as one never synced here, and a warning says so: `push` ends with exit 3, `sync` merges it with HEAD and removes nothing on either side, or
+  stops (exit 4) where both have a file. When HEAD has no files at all, `sync` stops too: they may have been taken out on purpose. A folder of a path is refused
+  until it is pulled again.
+- Without files (a new disk's own `lost+found` doesn't count), `push` and `sync` refuse it when HEAD has files for it (exit 1, `refused` is `empty-folder`), with
+  `--fail-on-empty` or not. Mount the disk, and run the same command again; or `pull --to` it, if the files are wanted there.
+- `push --force` takes nothing out of HEAD from such a folder: see `--delete-from-head=N` below.
+
+The tags aren't pushed, compared or merged. When the tag can't be renewed (a full disk, a folder that its owner may not write to), a push goes on with the old one
+and says so (`--json`: `tag_not_renewed`): the folder's next pushes go on too, a `sync` says so and merges until one of them has renewed it, so what was deleted there comes back. On a file system that keeps no such
+attributes, or no time of making, and where the folder never had a tag and may only be read (a read-only mount, somebody else's folder), a folder has no version that it last matched (`no_base`, with `error` `untagged`):
+
+- A folder of the whole volume: its pushes end with exit 3 and its syncs merge, so what was deleted there comes back.
+- A folder of a path can only be pulled there: `push` and `sync` refuse it (exit 1), and the pull says so at once. Where a folder can't have a tag at all, pull the path into a new folder on
+  another file system, and copy there the files you changed. Where the tag only couldn't be written, for want of room, say, the same `pull` again gives it one once there is room.
+
+What this can't see: older files that are copied over those in the folder itself
+(`rsync --delete` from a backup, say) are changes like any other.
+
+**What is read is that folder.** `push` and `sync` hold the folder open from when they ask whether it is the one of the record, and on Linux they read it through that (by `/proc/self/fd`), not by
+its path. So when it is away for a while, with another folder in its place, the other one's files aren't taken for its own; when another one is there at the end, the command stops (see below). On Linux
+this needs `/proc`: without it, a command that reads the folder stops before it changes anything (exit 1). On other systems the folder is read by its path, and one that takes its place for a
+while and is gone by the end isn't noticed.
+
 **A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
 told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder
 is there by then (`--json`: `stopped_by`). If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that,
@@ -292,8 +322,8 @@ looked at, that is left the same way, and the command says so (exit 1); a plan l
 meanwhile, or is at work in it. A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync` refuses it as gone.
 
 **The command looks when it ends:** if the disk goes away later, or the command is killed or crashes, the record stays, and the next `sync`
-of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. So a program that syncs a disk that can go away
-should always pass `--fail-on-empty`.
+of the empty mount point is refused, since that is another folder (see above; elsewhere than on Linux it takes every file as deleted, unless it has `--fail-on-empty`).
+A program that syncs a disk that can go away should pass `--fail-on-empty` all the same: it also refuses the folder itself when it has been emptied.
 A `pull` of the whole volume into a folder with files reads the folder's record just before it opens the folder: if the folder is
 replaced between the two and that pull then stops part-way, the old record can stay on the other folder.
 
@@ -302,25 +332,34 @@ the empty folder isn't filled, and the record stays for the disk (exit 1, `refus
 0, `replaced`). Mount the disk, then `sync`. (A folder of part of the volume whose disk goes away just when a pull has filled it says that the
 pull didn't finish: run that `pull` again. It puts HEAD's files over those that differ, and brings back those that aren't there, so if anything there has a change of yours that isn't pushed (edited, added or deleted), whenever you made it, pull
 into a new folder instead, compare the two, and copy there the files you changed or added in the old one; for one that differs in HEAD
-too, put both changes together by hand.) Before that, keep `--fail-on-empty`: a `sync`
-without it takes every file as deleted. To have
+too, put both changes together by hand.) Before that, keep `--fail-on-empty`: elsewhere than on Linux
+a `sync` without it takes every file as deleted. To have
 the files in the empty folder instead, use `sb-cloud pull --to` it.
-**When the command had no `--fail-on-empty`, or the folder there has any file, the next `sync` of a whole-volume folder fills it and records it. When the
-disk is mounted there again, files that it lacks count as deleted.** `pull` into it before a `sync` then: that brings those files back, but
-replaces files that were edited on the disk and never pushed, so save a copy of them first.
+When the folder there was filled and recorded, and then the disk is mounted there again, the disk's is another folder (see above): its old files aren't taken for
+edits, nor what it lacks for deleted. (Elsewhere than on Linux files that it lacks count as deleted: `pull` into it before a `sync` then. That brings those files
+back, but replaces files that were edited on the disk and never pushed, so save a copy of them first.)
 
 A `sync` that makes a gone folder again looks at it before it writes the first file: one that was replaced, or has files, is synced as it
 is, not filled (on Windows it always is).
 
-An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
+An **empty** folder that is the recorded one is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
 `--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also
 when it becomes empty while it is read: use that where an empty folder can be a disk that isn't mounted. Nor does `sync` or `push --keep-both` fill it then when
 the folder was synced here and has no base (see above), or its first pull was cut off: which files were its isn't known. Nor when what an earlier push noted can't be read. If HEAD has no files either, there is nothing to do, and the
 empty one isn't recorded in its place. Somebody who has emptied such a folder, or whose first pull into a new one was killed
 before its first file, leaves the option out: a `sync` then brings HEAD's files back (so does
-`pull --to`), and `push --force` takes them out of HEAD. A folder with
+`pull --to`), and `push --force` takes them out of HEAD (with `--delete-from-head=N`, when it isn't the recorded one). A folder with
 anything in it, one stray file too, isn't empty; and a folder that had no files
 when it was last synced, or whose files are gone from HEAD too, deletes nothing and syncs as usual. The versions before keep their files either way.
+
+**`push --force`** makes HEAD what the folder is, whatever others have pushed. From a folder that isn't the recorded one, or where that can't be told (another one, see
+above; one that was never synced here; one whose record has no version; one marked as not on its disk), it does that only as long as nothing goes from HEAD: when HEAD has a file, a link or an empty
+folder that isn't there, or that is something of another kind there, it stops before anything is written, says how many, and names the disk first (exit 1,
+`refused` is `empty-folder`, or `deletes-from-head` when the folder has files; `--plan` too). **`--delete-from-head=N`** beside `--force` takes up to N of them out of HEAD (`--json`
+`removes_files`: how many; the versions before keep them, as long as the history is kept); the folder is the recorded one from then on. When there are more than N by then, since a disk went
+away meanwhile, say, it stops with the new number. After the folder was read, what was stored is compared with HEAD once more: when others lack there than were counted before, or are gone by
+then, it stops too. When the option is given, its N holds for the recorded folder as well; without it that one takes out what was deleted there, as many as they are. So a script that makes a folder anew each time and pushes it with `--force` needs the option as soon as a file has gone. No program should add it by itself, or raise the
+number. With `--fail-on-empty` too, an empty folder is refused all the same.
 
 An **incomplete snapshot** is what a push by an older client left when it failed because it couldn't read some files: they
 are missing from it. No command restores one, builds on one or commits one, and it doesn't count as the volume having a
@@ -639,7 +678,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   1. (the default; loses nothing) move DIR aside, `pull --to DIR` (an empty folder has nothing to lose), copy back
      what to keep, then `sync DIR`. For a folder of a path, `pull PATH --to DIR`: its files belong under PATH, not at the volume's
      root. (When HEAD has no PATH any more, the message says how to bring its files back.)
-  2. Only for a folder of the whole volume, and only when it is known to be the copy to keep: `push DIR --force` publishes it as it is. It DISCARDS
+  2. Only for a folder of the whole volume, and only when it is known to be the copy to keep: `push DIR --force` (with `--delete-from-head=N`, when it asks for that) publishes it as it is. It DISCARDS
      HEAD's changes that aren't in the folder: those stay only in older snapshots, until retention removes them.
   A hub or service treats it as a failed save to show the user, never one to retry, and never runs `--force` on its
   own.

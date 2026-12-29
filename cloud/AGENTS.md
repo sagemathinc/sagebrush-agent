@@ -17,7 +17,9 @@ sb-cloud sync .               # pull, push or merge; exit 0 = done
   - `sb-cloud push . --keep-both`: keep both. Theirs stays at the name, yours goes to `NAME.conflict-HOST-TIME`.
     Then read both and resolve.
   - `sb-cloud pull --to . --delete`: take theirs and drop your local changes.
-  - `sb-cloud push . --force`: take yours. Theirs stays in history.
+  - `sb-cloud push . --force`: take yours. Theirs stays in history. When this isn't known to be the folder that was last synced
+    here and HEAD has files that it lacks, it stops (exit 1) and names `--delete-from-head=N`. Its disk may not be
+    mounted, so ask the person before you add that option.
 - **3** (from `push`): someone pushed after your last sync. Run `sync`.
 
 ## Habits that keep it safe

@@ -344,7 +344,8 @@ is, not filled (on Windows it always is).
 
 An **empty** folder that is the recorded one is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
 `--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also
-when it becomes empty while it is read: use that where an empty folder can be a disk that isn't mounted. Nor does `sync` or `push --keep-both` fill it then when
+when it becomes empty while it is read, or its files are away just then and nothing is stored of them. (Nor from one whose files are all over `--skip-larger-than` when HEAD has none of them: only a push
+without `--fail-on-empty` goes through then, and it takes HEAD's files out.) Use that where an empty folder can be a disk that isn't mounted. Nor does `sync` or `push --keep-both` fill it then when
 the folder was synced here and has no base (see above), or its first pull was cut off: which files were its isn't known. Nor when what an earlier push noted can't be read. If HEAD has no files either, there is nothing to do, and the
 empty one isn't recorded in its place. Somebody who has emptied such a folder, or whose first pull into a new one was killed
 before its first file, leaves the option out: a `sync` then brings HEAD's files back (so does

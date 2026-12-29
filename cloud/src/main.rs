@@ -5631,7 +5631,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         // (the same node the fork makes for the volume's root when an entry below needs it)
         let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
             rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
-        let src = KeepSkipped { inner: local, dir: dir.to_path_buf(), root: paths[0].clone(), root_node, watch, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
+        let src = KeepSkipped { inner: local, dir: dir.to_path_buf(), root: paths[0].clone(), root_node, watch, plan, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
         Ok(repo.archive(&opts, &src, snap, &paths))
     };
     progress::collect_start(dir, root);
@@ -5667,6 +5667,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  the snapshot is whole, whatever became of the folder since. Else: here, and the snapshot of the path with the
     //  local index is removed where storage allows, or left as that of a push that lost the race for HEAD is)
     if r.is_err() || !walk_checked.get() {
+        walk_ended(plan);
         if let Some(lost) = lost(dir, watch) {
             if let (Ok(r), false) = (&r, plan) {
                 let _ = repo.delete_snapshots(&[r.id]);
@@ -6026,6 +6027,8 @@ struct KeepSkipped {
     root_node: Option<rustic_core::repofile::Node>,
     /// See [`lost`].
     watch: bool,
+    /// Tests only: the pause at the end of the walk
+    plan: bool,
     skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
 }
 
@@ -6194,8 +6197,11 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
 
 impl KeepSkipped {
     fn lost(&self) -> Box<dyn Fn() -> Option<NoFiles> + Send> {
-        let (dir, watch) = (self.dir.clone(), self.watch);
-        Box::new(move || lost(&dir, watch))
+        let (dir, watch, plan) = (self.dir.clone(), self.watch, self.plan);
+        Box::new(move || {
+            walk_ended(plan);
+            lost(&dir, watch)
+        })
     }
 }
 
@@ -6679,6 +6685,14 @@ fn backup_resuming(s: &Session, dir: &Path, parent: Option<&str>, hash: bool, sk
     }
 }
 
+/// --last-save is refused for a folder of a path.
+fn whole_for_last_save(dir: &Path, prefix: &str) -> Result<()> {
+    if last_save().is_some() {
+        bail!("{} holds only part of the volume (/{prefix}): --last-save is for a whole one", dir.display());
+    }
+    Ok(())
+}
+
 fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).at("no folder", dir)?;
@@ -6696,6 +6710,7 @@ fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool
     // (a path's empty one has no version either: with --delete-from-head it is compared with HEAD's)
     test_pause("SBCLOUD_TEST_PAUSE_VACANT");
     if let Some(prefix) = folder_state(s.c, &dir).filter(|_| force && inside(&dir).is_ok_and(|at| vacant(&at))).filter(|f| f.not == Some(NotBy::Another)).and_then(|f| f.prefix) {
+        whole_for_last_save(&dir, &prefix)?;
         forced(s, &dir, Some(&prefix), false, None, out)?;
         if let Some(head) = s.head()?.head.as_ref().filter(|_| out.obj.contains_key("removes_files")) {
             return sparse_push(s, &dir, seen, &prefix, &head.snapshot, plan, true, hash, out);
@@ -6705,9 +6720,7 @@ fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool
         return Ok(Ok(()));
     }
     if let Some((prefix, pb)) = sparse_of(s, &dir)? {
-        if last_save().is_some() {
-            bail!("{} holds only part of the volume (/{prefix}): --last-save is for a whole one", dir.display());
-        }
+        whole_for_last_save(&dir, &prefix)?;
         return sparse_push(s, &dir, seen, &prefix, &pb, plan, force, hash, out);
     }
     whole_folder(s.c, &dir)?;
@@ -6957,13 +6970,15 @@ enum NoFiles {
     EmptyNoted { dir: PathBuf, note: PathBuf, why: String },
     /// An empty one in the place of the one the command worked on, with --fail-on-empty
     Swapped(PathBuf),
+    /// One that isn't empty now, or not any more, but of which nothing was stored, with --fail-on-empty
+    NothingStored(PathBuf),
 }
 
 impl NoFiles {
     fn kind(&self) -> &'static str {
         match self {
             NoFiles::Gone { .. } | NoFiles::GoneEmpty { .. } | NoFiles::GoneNoBase { .. } | NoFiles::GoneNoted { .. } | NoFiles::GoneAside(_) | NoFiles::GoneAbove { .. } | NoFiles::GoneBeneath { .. } | NoFiles::Removed(_) => "folder-gone",
-            NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyOther { .. } | NoFiles::Forced { empty: true, .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_) => "empty-folder",
+            NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyOther { .. } | NoFiles::Forced { empty: true, .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_) | NoFiles::NothingStored(_) => "empty-folder",
             NoFiles::Forced { empty: false, .. } => "deletes-from-head",
         }
     }
@@ -7002,6 +7017,8 @@ impl std::fmt::Display for NoFiles {
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
+            NoFiles::NothingStored(d) => write!(f, "there was nothing to store in {} when it was read, and the version it would replace has files: nothing was committed \
+                (--fail-on-empty). If its disk was away, run the same command again", d.display()),
             NoFiles::EmptyNoBase { dir, from } => {
                 let (d, pull) = (dir.display(), pull_cmd(from.as_deref(), &dir_word(dir)));
                 write!(f, "{d} was synced here before and is empty, and HEAD has files there. Which version it last matched isn't \
@@ -7078,11 +7095,21 @@ fn deletes_files<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>,
     Ok(has_entries(repo, over, root)? && head.map_or(Ok(true), |h| has_entries(repo, h, root))?)
 }
 
+/// Whether the backup `read` of a folder, to volume path `root`, has no entry at all. A dry one stores no tree to ask: both have counted the snapshot's
+/// own tree and the folders of `root`, or (a path's folder where the walk found nothing) only the first.
+fn nothing_in(read: &SnapshotFile, root: &str) -> bool {
+    let above = 1 + root.split('/').filter(|p| !p.is_empty()).count() as u64;
+    read.summary.as_ref().is_some_and(|m| m.total_files_processed == 0 && m.total_dirs_processed <= above)
+}
+
 /// When `dir` is empty and replaces files of snapshot `over` at volume path `root`: says that they are deleted (once), or
-/// refuses with --fail-on-empty. Called before the folder is read, and after it with the backup `read`.
+/// refuses with --fail-on-empty, also when only that backup has nothing. Called before the folder is read, and after it with the backup `read`.
 fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Option<&SnapshotFile>, out: &mut Out) -> Result<()> {
     let some_read = read.and_then(|r| r.summary.as_ref()).is_some_and(|m| m.total_files_processed > 0);
-    let Some(over) = over.filter(|_| !some_read && !out.obj.contains_key("emptied") && (is_empty(dir) || held_is(dir, is_empty))) else { return Ok(()) };
+    let empty = !some_read && (is_empty(dir) || held_is(dir, is_empty));
+    // (the files can be back by now, as when its disk was away while it was read: what counts then is what was stored of it)
+    let none_stored = fail_on_empty() && read.is_some_and(|r| nothing_in(r, root));
+    let Some(over) = over.filter(|_| (empty || none_stored) && !out.obj.contains_key("emptied")) else { return Ok(()) };
     let deletes = if read.is_some() && last_save().is_some() {
         // (emptied while it was read: the versions are read without the cache, which can be on a disk that hangs)
         let ids = s.head()?.head.as_ref().map(|h| h.index.clone()).unwrap_or_default();
@@ -7095,7 +7122,7 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
     };
     if deletes? {
         if fail_on_empty() {
-            return Err(NoFiles::Empty(dir.to_path_buf()).into());
+            return Err(if empty { NoFiles::Empty(dir.to_path_buf()) } else { NoFiles::NothingStored(dir.to_path_buf()) }.into());
         }
         let files = match s.head()?.head.as_ref().filter(|_| last_save().is_none()) {
             Some(head) => {
@@ -8666,7 +8693,7 @@ fn stopped_by(e: &anyhow::Error) -> Option<String> {
 ///
 /// For a plan (`plan`: see [`plan_of`]) also when it ends well: what it says is of a folder that isn't there any more.
 fn stopped<E: Into<String>>(c: &Conf, here: &MadeDir, rel: &str, plan: Option<PlanOf>, done: Result<Result<(), E>>) -> Result<Result<(), E>> {
-    let said = |e: &anyhow::Error| e.is::<Another>() || e.is::<Replaced>() || matches!(e.downcast_ref(), Some(NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyOther { .. } | NoFiles::Forced { .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_)));
+    let said = |e: &anyhow::Error| e.is::<Another>() || e.is::<Replaced>() || matches!(e.downcast_ref(), Some(NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyOther { .. } | NoFiles::Forced { .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_) | NoFiles::NothingStored(_)));
     if plan.is_none() && matches!(&done, Ok(Ok(()))) || matches!(&done, Err(e) if said(e)) {
         return done;
     }
@@ -10212,6 +10239,15 @@ struct TrashEntry {
     snapshot: String,
     time: u64,
     host: String,
+}
+
+/// The folder's walk is at its end. (Each name where [`test_pause`] is called: a release build keeps one that is chosen before)
+fn walk_ended(plan: bool) {
+    if plan {
+        test_pause("SBCLOUD_TEST_PAUSE_DRY_WALKED");
+    } else {
+        test_pause("SBCLOUD_TEST_PAUSE_WALKED");
+    }
 }
 
 /// Tests only (tests/codex-final.sh; hooks build): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s)

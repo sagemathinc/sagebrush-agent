@@ -12833,8 +12833,14 @@ c=dict(l.strip().split("=",1) for l in open(sys.argv[1]) if "=" in l); c["expire
   SBCLOUD_CREDS=$PWD/gone.creds $B --json status A > out.txt 2> err.txt; rc=$?
   [ $rc = 1 ] && grep -q '"ended": *"line"' out.txt || { cat out.txt err.txt; fail "status without the storage: exit $rc"; return 1; }
   { cat "$creds"; echo "expires=$(($(date +%s) - 9))"; } > old.creds; chmod 600 gone.creds old.creds
-  how=$SECONDS; SBCLOUD_CREDS=$PWD/old.creds $B --json status A > out.txt 2> err.txt; rc=$?; how=$((SECONDS - how))
+  # (beside it, a disk that hangs: a pipe that is written once, for the start, and never again. Then no request is sent, and it is neither the
+  # access nor the line)
+  mkfifo -m 600 hangs.creds; cat old.creds > hangs.creds &
+  { how=$SECONDS; SBCLOUD_CREDS=$PWD/hangs.creds timeout 200 $B --json status A > hangs.txt 2> hangs.err; echo "$? $((SECONDS - how))" > hangs.rc; } & g=$!
+  how=$SECONDS; SBCLOUD_CREDS=$PWD/old.creds $B --json status A > out.txt 2> err.txt; rc=$?; how=$((SECONDS - how)); wait $g
   [ $rc = 1 ] && [ $how -lt 80 ] && grep -q '"ended": *"access"' out.txt || { cat out.txt err.txt; fail "status with access that has ended: exit $rc after $how s"; return 1; }
+  read -r rc how < hangs.rc
+  [ $rc = 1 ] && [ $how -lt 80 ] && ! grep -q '"ended"' hangs.txt && grep -q "disk doesn't answer" hangs.err || { cat hangs.txt hangs.err; fail "status with a credential file that hangs: exit $rc after $how s"; return 1; }
   # a file that is read again on the way isn't taken where a disk's time is limited
   g=$(gen); echo three > A/x; SBCLOUD_CREDS=$PWD/old.creds $B --json push A --last-save u2 --disk-wait 20 > out.txt 2> err.txt; rc=$?
   [ $rc = 1 ] && [ "$(gen)" = "$g" ] && grep -q "SBCLOUD_CREDS=-" err.txt || { cat out.txt err.txt; fail "--disk-wait with a file that is renewed: exit $rc"; return 1; }

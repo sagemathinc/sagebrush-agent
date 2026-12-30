@@ -31,7 +31,7 @@ const LINE: u64 = 64 * 1024;
 
 type Creds = BTreeMap<String, String>;
 
-/// Whether a request was given up because its access had ended (and none has got any since).
+/// Whether the last request that got no access was given up because that had ended (and none has got any since).
 static OVER: AtomicBool = AtomicBool::new(false);
 
 pub fn over() -> bool {
@@ -136,7 +136,7 @@ pub fn expires(creds: &BTreeMap<String, String>) -> anyhow::Result<Option<i64>> 
 
 /// The credentials that `from` has, asked for again whenever they are about to end.
 pub fn chain(from: Source, endpoint: String) -> ProvideCredentialChain<Credential> {
-    ProvideCredentialChain::new().push(Renewed { from, endpoint, waits: Mutex::new(None) })
+    ProvideCredentialChain::new().push(Renewed { from, endpoint, waits: Mutex::default(), reading: Default::default() })
 }
 
 fn unix_now() -> i64 {
@@ -150,13 +150,20 @@ struct Renewed {
     /// The end of the access that is waited for, and since when: one wait for all requests, also for one that is made
     /// again after it ran out of time in it.
     waits: Mutex<Option<(Option<i64>, tokio::time::Instant)>>,
+    /// The read of the file that is under way, and until when it's waited for. One for all requests too: it goes on when the
+    /// one that began it is given up, and a disk that doesn't answer has only this one to answer.
+    reading: Mutex<Option<Reading>>,
 }
+
+type Reading = (tokio::time::Instant, tokio::task::JoinHandle<std::io::Result<String>>);
 
 /// What there is for a request now.
 enum Now {
     Held(Credential),
     /// Nothing that still holds: when it ended, if that is known, and why the file can't be read, if that is it.
     Not(Option<i64>, Option<String>),
+    /// The disk that the file is on didn't answer in time.
+    Stuck,
     /// Nobody is there to renew it.
     Closed,
 }
@@ -168,17 +175,40 @@ impl std::fmt::Debug for Renewed {
 }
 
 impl Renewed {
-    /// What is given now, by `until` at the latest.
-    async fn read(&self, until: tokio::time::Instant) -> Now {
+    /// The file's text, read on a thread of its own. None: the disk doesn't answer.
+    async fn text(&self, path: &std::path::Path) -> Option<std::io::Result<String>> {
+        loop {
+            // (given up here, by this limit or by who asks, it's still there for the next one)
+            let done = {
+                let mut reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+                let (until, read) = reading.get_or_insert_with(|| {
+                    // (within the wait for access, if there is one, and 5 s at least)
+                    let (now, waits) = (tokio::time::Instant::now(), *self.waits.lock().unwrap_or_else(|e| e.into_inner()));
+                    let until = waits.map(|(_, since)| since + WAIT).filter(|until| *until > now).map_or(now + WAIT, |until| until.max(now + Duration::from_secs(5)));
+                    let path = path.to_path_buf();
+                    (until, tokio::task::spawn_blocking(move || std::fs::read_to_string(path)))
+                });
+                if !read.is_finished() && tokio::time::Instant::now() >= *until {
+                    return None;
+                }
+                if read.is_finished() { reading.take() } else { None }
+            };
+            if let Some((_, read)) = done {
+                return Some(read.await.unwrap_or_else(|e| Err(std::io::Error::other(e))));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What is given now.
+    async fn read(&self) -> Now {
         let c = match &self.from {
             Source::File(path) => {
-                // (on a thread of its own: a disk that doesn't answer holds up no other request)
-                let path = path.clone();
-                match tokio::time::timeout_at(until, tokio::task::spawn_blocking(move || std::fs::read_to_string(path))).await {
+                match self.text(path).await {
                     // (one that isn't whole isn't renewed yet)
-                    Ok(Ok(Ok(t))) => parse_creds(&t).ok().filter(|c| c.contains_key("expires")),
-                    Ok(Ok(Err(e))) => return Now::Not(None, Some(e.to_string())),
-                    _ => return Now::Not(None, Some("the disk doesn't answer".into())),
+                    Some(Ok(t)) => parse_creds(&t).ok().filter(|c| c.contains_key("expires")),
+                    Some(Err(e)) => return Now::Not(None, Some(e.to_string())),
+                    None => return Now::Stuck,
                 }
             }
             Source::Input(input) => {
@@ -217,7 +247,7 @@ impl ProvideCredential for Renewed {
     async fn provide_credential(&self, _: &Context) -> reqsign_core::Result<Option<Credential>> {
         let mut since = tokio::time::Instant::now();
         loop {
-            let (end, unread) = match self.read(since + WAIT).await {
+            let (end, unread) = match self.read().await {
                 Now::Held(c) => {
                     *self.waits.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     OVER.store(false, Ordering::SeqCst);
@@ -227,6 +257,11 @@ impl ProvideCredential for Renewed {
                     if !OVER.swap(true, Ordering::SeqCst) {
                         say_err("sb-cloud: standard input was closed, and with it the access to the storage: nothing more is asked of it");
                     }
+                    return Ok(None);
+                }
+                Now::Stuck => {
+                    OVER.store(false, Ordering::SeqCst);
+                    say_err("sb-cloud: the credential file can't be read (the disk doesn't answer)");
                     return Ok(None);
                 }
                 Now::Not(end, unread) => (end, unread),
@@ -243,7 +278,10 @@ impl ProvideCredential for Renewed {
             if since.elapsed() >= WAIT {
                 match unread {
                     // (no word about the access itself)
-                    Some(why) => say_err(&format!("sb-cloud: the credential file can't be read ({why})")),
+                    Some(why) => {
+                        OVER.store(false, Ordering::SeqCst);
+                        say_err(&format!("sb-cloud: the credential file can't be read ({why})"));
+                    }
                     None => {
                         if !OVER.swap(true, Ordering::SeqCst) {
                             say_err("sb-cloud: the access to the storage ended and wasn't renewed within a minute: run the command again once it is");
@@ -390,6 +428,60 @@ mod tests {
             b.write("unitmoved", 3600, &other.at);
             op.read("HEAD").await.unwrap_err();
             assert!(b.who().is_empty() && other.who().is_empty());
+        });
+    }
+
+    /// Lets go whoever still waits for the pipe at the end of a test: the test's threads are waited for.
+    #[cfg(unix)]
+    struct Written(PathBuf);
+    #[cfg(unix)]
+    impl Drop for Written {
+        fn drop(&mut self) {
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&self.0).map(|_open| std::thread::sleep(Duration::from_millis(100)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_that_gets_no_answer_is_one_for_all_requests() {
+        on_a_fast_clock(async {
+            let b = Bench::new("stuck").await;
+            b.write("unitstuck", 60, &b.at);
+            let op = b.op();
+            // (a pipe that nobody writes to: whoever opens it is held up, as by a disk that hangs)
+            let creds = b.dir.join("creds");
+            std::fs::remove_file(&creds).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&creds).status().unwrap().success());
+            let _end = Written(creds.clone());
+            // (the clock doesn't run by itself while a thread is held up)
+            let start = tokio::time::Instant::now();
+            let asked = async {
+                for _ in 0..2 {
+                    tokio::time::timeout(Duration::from_secs(25), op.read("HEAD")).await.unwrap_err();
+                }
+                let (one, two) = tokio::join!(op.read("HEAD"), op.stat("HEAD"));
+                assert!(one.is_err() && two.is_err());
+                // (one that comes later isn't held up again)
+                op.read("HEAD").await.unwrap_err();
+                start.elapsed().as_secs()
+            };
+            tokio::pin!(asked);
+            let took = loop {
+                tokio::select! { biased; took = &mut asked => break took, () = tokio::time::advance(Duration::from_millis(500)) => {} }
+                assert!(start.elapsed().as_secs() < 100, "held up for longer than one wait");
+            };
+            assert!((59..63).contains(&took), "{took} s");
+            assert!(b.who().is_empty());
+            // (it answers after all: that same read serves the next request)
+            std::fs::write(&creds, format!("access_key_id=unitanswer\nsecret_access_key=secret-of-unitanswer\ns3_endpoint={}\nexpires={}\n", b.at, unix_now() + 3600)).unwrap();
+            // (as soon as its thread has got it)
+            let mut again = 0;
+            while op.read("HEAD").await.is_err() {
+                again += 1;
+                assert!(again < 1000, "the read that began before has its answer, and no request gets it");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(b.who(), ["unitanswer"]);
         });
     }
 

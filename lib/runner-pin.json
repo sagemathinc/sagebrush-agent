@@ -1,23 +1,23 @@
 {
  "comment": "What the Delegate runner runs (lib/task-runner.mjs): Deno, per platform, npm's tarball for it, its size and sha256, and every file in it; the engine (the sagebrush npm package, run as dist/sagebrush.cjs); and the zone data shipped in lib/tzdata/zoneinfo (from the tzdata wheel named here), every file. From scripts/runner-pin.mjs, by a reviewed edit only.",
  "deno": {
-  "version": "2.9.6",
+  "version": "2.9.10",
   "platforms": {
    "linux-x64": {
     "package": "@deno/linux-x64-glibc",
-    "url": "https://registry.npmjs.org/@deno/linux-x64-glibc/-/linux-x64-glibc-2.9.6.tgz",
-    "size": 42285097,
-    "sha256": "a6596af07f3570b4f1ffa6783bfee9942aac14a719a601baa6bf5b71bf0105e2",
-    "integrity": "sha512-3md4TKLCuzsLDmfOoC5KN7NAZaxSVkMgm64vg6foD00JBADCpYS2/5QqXfzgnP5ZQz3iLP9vBQJtEgc116OAoQ==",
+    "url": "https://registry.npmjs.org/@deno/linux-x64-glibc/-/linux-x64-glibc-2.9.10.tgz",
+    "size": 43715911,
+    "sha256": "1b794e106a4a1c6d2d3587112c72f8d8931fbd9db38935c077d53115ee561faf",
+    "integrity": "sha512-Tb1+MxuGrPT3T7E+tiG0C9W/hbgakzvbkJHI9xPEWlmafODo8S+3FSHxpAQcrXG67/MCpTpB2TR6Lye1xT9S/w==",
     "files": {
      "deno": {
-      "size": 95600728,
-      "sha256": "bceb5b6a6239b0b010418406d8c77a508f67cf4337d94288f1c19fe71304aab0",
+      "size": 99100152,
+      "sha256": "33a65bff89cc744cdd766078f37b5076e0b1f3b1b3b0c18d1ef1c0025c0638c2",
       "exec": true
      },
      "package.json": {
-      "size": 476,
-      "sha256": "ecf4896401e877a96f9e75fbcb7a40f8490673257fc36ac2dee8f8180246073f"
+      "size": 477,
+      "sha256": "6027a678b82632e2a5293dc315191e6cacb689047a1ea5507c8b8dac7c9321a4"
      },
      "README.md": {
       "size": 88,
@@ -28,19 +28,19 @@
    },
    "linux-arm64": {
     "package": "@deno/linux-arm64-glibc",
-    "url": "https://registry.npmjs.org/@deno/linux-arm64-glibc/-/linux-arm64-glibc-2.9.6.tgz",
-    "size": 40997166,
-    "sha256": "8e32a9c72c84c14f91fde26efbef0b5f347286f3c68b4b7d4b8040ae9e6f42ec",
-    "integrity": "sha512-poqhoH9B3nYloigEMPT5t8HY+wBeiuea1An5Q7fqgJzP0SYmWsoS/oUnWO/pEiA4ofzIBy1Elt/in58xKtxEoQ==",
+    "url": "https://registry.npmjs.org/@deno/linux-arm64-glibc/-/linux-arm64-glibc-2.9.10.tgz",
+    "size": 42047397,
+    "sha256": "cf0ba73c46c7a1622aa7178a77d3a90512b47491d4e264111d6d252510a0313f",
+    "integrity": "sha512-FVksZNspfenOxc2eOI8vq/ncg3mdcrh7/0MHU/rS5dCDmesVCgQJdiRoV6dVfvLAka1Qv0RYxG8ss3bLCEX1bQ==",
     "files": {
      "deno": {
-      "size": 84905856,
-      "sha256": "d08d392418df53f4e6e88a08909c0e1bccbf9adcead7232df72b6ad6075ec416",
+      "size": 87708760,
+      "sha256": "a72e11920836981a83b020911a006e95c6c61c68bbb5314f48a48c3312b9fba5",
       "exec": true
      },
      "package.json": {
-      "size": 482,
-      "sha256": "26f35747c6925073d6effa18bda6d248bdb9162e764a4db671e527c3b6d9afa1"
+      "size": 483,
+      "sha256": "23cefe952207d0a8177a446967d0c353320c8916132d48015bef6282f34b49e7"
      },
      "README.md": {
       "size": 92,
@@ -51,19 +51,19 @@
    },
    "darwin-x64": {
     "package": "@deno/darwin-x64",
-    "url": "https://registry.npmjs.org/@deno/darwin-x64/-/darwin-x64-2.9.6.tgz",
-    "size": 42906340,
-    "sha256": "7de9ca51343ef2f2ef1996e4a673d37920386681c3fef4aa964638ec62df398f",
-    "integrity": "sha512-tPi3CWPRdjW1MaWlvWjORE7Ass5SADdWdj1BF1Q1PEdzi+5u/mC5YhmZzniMiPr81PpaFeqjXaLAsfb8lFsZ0Q==",
+    "url": "https://registry.npmjs.org/@deno/darwin-x64/-/darwin-x64-2.9.10.tgz",
+    "size": 44764017,
+    "sha256": "48e8d845d7ae931ad12a0567c88965db0bf47b37439bb22a1987026e88bcd736",
+    "integrity": "sha512-bhMwyXqArSKtWkpSD7eCa2gUFF5n+4Ih1+v03PzVDNxFd+thoppZ6QwGoxHJkbYlAt1jpCI2S5VEiP1pd4/TmQ==",
     "files": {
      "deno": {
-      "size": 97693344,
-      "sha256": "ec9fbd8e8f5f6ca5ceb0ebe4a564636f2c698bf60e3187460ded400cc0147fd5",
+      "size": 102337744,
+      "sha256": "3ad871be538d91ea5fcba987fe85baaff15e2ebbe02726d392e1395a7fae2949",
       "exec": true
      },
      "package.json": {
-      "size": 438,
-      "sha256": "a2266c8c3d1c9c87381c8088e3600c8ec3cde361ff2a8a7414bfd40b7d64bb4c"
+      "size": 439,
+      "sha256": "0d4624b0042d73861244ad6020c507c5b92a0838b23f7dbbf24cff584e6b5866"
      },
      "README.md": {
       "size": 78,
@@ -74,19 +74,19 @@
    },
    "darwin-arm64": {
     "package": "@deno/darwin-arm64",
-    "url": "https://registry.npmjs.org/@deno/darwin-arm64/-/darwin-arm64-2.9.6.tgz",
-    "size": 39597481,
-    "sha256": "60321cf03244e275589f0d099575bfc739c72ff5aa6e9d19d47d8f0757c24bad",
-    "integrity": "sha512-V8uO1Aolrl/yvdMb5lOtgtigs8YuZBjrOrgviVMiYkQ0swymFfzkae1wZak4Xi24t7vf7d/eiMb/7ryjjVm+tg==",
+    "url": "https://registry.npmjs.org/@deno/darwin-arm64/-/darwin-arm64-2.9.10.tgz",
+    "size": 40796962,
+    "sha256": "4a74670e2c574d3e46aa311ccc9c054603fa3cfdaff26d11e336802fca096767",
+    "integrity": "sha512-5yrWbeU6xIyhSiQuq2X5+BobKlv2cey35fZ2qxf/rCCXZRz0nnriQ23OE+2odN96egMhxZmtxW9VhNq0AIEybg==",
     "files": {
      "deno": {
-      "size": 80915104,
-      "sha256": "b3ac3bd206e48c26026cadd80c1367e96c149f9c66130952382a642b09fa8a71",
+      "size": 83946992,
+      "sha256": "90b73e204e819c4acdc3ee8be3cbff1730c42a64789dbd0914b6f92523d81c4d",
       "exec": true
      },
      "package.json": {
-      "size": 444,
-      "sha256": "2734584eb6267b495ed86c27280734e078208b3b59197ef1d53882bf41a784d0"
+      "size": 445,
+      "sha256": "d9a21edc40019c9928696ecc73290ca0cc58d4016ffbdd6bd6b31d481a3f4fd8"
      },
      "README.md": {
       "size": 82,

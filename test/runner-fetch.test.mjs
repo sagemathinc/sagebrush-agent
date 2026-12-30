@@ -41,11 +41,11 @@ function server(routes) {
 }
 const scratch = () => tmpDir("sb-runner-cache-");
 
-test("the pins: Deno 2.9.6 for the four M1 platforms from npm only; the engine sagebrush 0.10.3 from npm, run as dist/sagebrush.cjs; the zone data pinned file by file", () => {
-  assert.equal(RUNNER_PIN.deno.version, "2.9.6");
+test("the pins: Deno 2.9.10 for the four M1 platforms from npm only; the engine sagebrush 0.10.3 from npm, run as dist/sagebrush.cjs; the zone data pinned file by file", () => {
+  assert.equal(RUNNER_PIN.deno.version, "2.9.10");
   assert.deepEqual(Object.keys(RUNNER_PIN.deno.platforms).sort(), ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
   for (const e of Object.values(RUNNER_PIN.deno.platforms)) {
-    assert.match(e.url, /^https:\/\/registry\.npmjs\.org\/@deno\/[a-z0-9-]+\/-\/[a-z0-9-]+-2\.9\.6\.tgz$/);
+    assert.match(e.url, /^https:\/\/registry\.npmjs\.org\/@deno\/[a-z0-9-]+\/-\/[a-z0-9-]+-2\.9\.10\.tgz$/);
     assert.equal(e.files.deno.exec, true);
     assert.match(e.sha256, /^[0-9a-f]{64}$/);
   }

@@ -88,7 +88,7 @@ test("no network, no subprocess, no foreign code, no Deno namespace; the environ
   try {
     const r = await h.runner.run(h.task, "nb/a.ipynb");
     const [envLine, secret, cfFirst] = r.report.cells[0].stdout.trim().split("\n");
-    assert.deepEqual(JSON.parse(envLine), ["DENO_DIR", "DENO_NODE_SHIM_ACTIVE", "HOME", "NO_COLOR", "PATH", "PYTHONTZPATH", "TMPDIR", "TZ", "TZDIR", ...(darwin ? ["__CF_USER_TEXT_ENCODING"] : [])]);
+    assert.deepEqual(JSON.parse(envLine), ["DENO_DIR", "DENO_NODE_SHIM_ACTIVE", "HOME", "NO_COLOR", "PATH", "PYTHONTZPATH", "SAGEBRUSH_ENGINE", "TMPDIR", "TZ", "TZDIR", ...(darwin ? ["__CF_USER_TEXT_ENCODING"] : [])]);
     assert.equal(secret, "False");
     const cfWant = darwin ? cfUserTextEncoding(process.getuid()) : null;
     assert.equal(JSON.parse(cfFirst), cfWant, "the first cell's __CF_USER_TEXT_ENCODING");

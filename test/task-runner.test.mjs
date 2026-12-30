@@ -138,9 +138,10 @@ test("the fixed launch: exactly the plan's argv, the environment replaced whole,
     `--allow-read=${work},${runTmp},${engine}`, `--allow-write=${work},${runTmp}`, "--allow-env", "--deny-net", "--deny-run", "--deny-ffi", "--deny-sys",
     engine, "notebook", "run", join(work, "nb dir/a.ipynb"), "--json", "--write", "--timeout", "300", "--confine", work, "--confine", runTmp, "--until-stdin-ends"]);
   // (the environment: exactly these keys, nothing of this process's)
-  assert.deepEqual(Object.keys(h.spawned[0].opts.env).sort(), ["DENO_DIR", "HOME", "NO_COLOR", "PYTHONTZPATH", "TMPDIR", "TZ", "TZDIR", ...(process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : [])]);
+  assert.deepEqual(Object.keys(h.spawned[0].opts.env).sort(), ["DENO_DIR", "HOME", "NO_COLOR", "PYTHONTZPATH", "SAGEBRUSH_ENGINE", "TMPDIR", "TZ", "TZDIR", ...(process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : [])]);
   assert.deepEqual(h.spawned[0].opts.env, runEnv({ work, runTmp }));
   for (const [k, v] of Object.entries(runEnv({ work, runTmp }))) assert.equal(s.env[k], v, k);
+  assert.equal(s.env.SAGEBRUSH_ENGINE, "wasm", "the engine as WebAssembly");
   assert.equal(h.spawned[0].opts.detached, true, "a process group of its own");
   assert.equal(s.cwd, join(work, "nb dir"));
   assert.equal(s.tmpMode, 0o700);
@@ -582,7 +583,7 @@ test("on macOS the run's __CF_USER_TEXT_ENCODING is the runner's own, from the u
   process.env.__CF_USER_TEXT_ENCODING = "0x0:0x8000100:0x0";
   try {
     const at = { work: "/w", runTmp: "/t" };
-    const base = ["DENO_DIR", "HOME", "NO_COLOR", "PYTHONTZPATH", "TMPDIR", "TZ", "TZDIR"];
+    const base = ["DENO_DIR", "HOME", "NO_COLOR", "PYTHONTZPATH", "SAGEBRUSH_ENGINE", "TMPDIR", "TZ", "TZDIR"];
     assert.deepEqual(Object.keys(runEnv(at, { platform: "linux", uid: 501 })).sort(), base);
     const mac = runEnv(at, { platform: "darwin", uid: 501 });
     assert.deepEqual(Object.keys(mac).sort(), [...base, "__CF_USER_TEXT_ENCODING"]);

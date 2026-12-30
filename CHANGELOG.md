@@ -1,5 +1,9 @@
 # sagebrush-agent changes
 
+## 0.9.2
+
+**Deno 2.9.10** (was 2.9.6) runs the notebooks of a Delegate task started with "May run code", always with the engine's WebAssembly build.
+
 ## 0.9.0
 
 **A message you send while Codex is working joins its turn, and this release includes everything in 0.8.19, 0.8.20 and 0.8.21.**

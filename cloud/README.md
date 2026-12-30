@@ -22,8 +22,9 @@ The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at ru
 put on a command line. Temporary credentials add a `session_token` line, and may add `expires=<unix seconds>`, by this
 computer's clock: the file is then read again before that time, so whoever writes it renews it while a command runs
 (at least 2 minutes ahead, whole, by renaming a new file into place, with the same endpoint). `SBCLOUD_CREDS=-` takes them from standard input instead, so that they are in no file: one line of
-JSON with the same names, and another whenever they are renewed; closed, nothing more is asked of the storage. With `--json`,
-`ended` says why a command stopped short: `access` (it ended and wasn't renewed), `refused` (the credentials) or `line` (the
+JSON with the same names, and another whenever they are renewed; closed, nothing more is asked of the storage. `--disk-wait` takes no
+file with `expires`, only standard input. With `--json`,
+`ended` says why a command stopped short, if it was the storage: `access` (it ended and wasn't renewed), `refused` (the credentials) or `line` (the
 storage wasn't reached, or too slowly). The token, the secret and the access key id
 are redacted from every message, and a value with a control character or any non-printable byte is refused when the
 file is read. A file that its group or others can read draws a warning. When S3 refuses the credentials, the command

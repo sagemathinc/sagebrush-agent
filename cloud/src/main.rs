@@ -400,6 +400,11 @@ fn conf() -> Result<Conf> {
     } else {
         warn_if_shared(Path::new(&path));
         let creds = parse_creds(&std::fs::read_to_string(&path).at("can't read the credential file", Path::new(&path))?)?;
+        // (the file would be read again while a request is signed, where no limit holds for a disk here: see limit.rs)
+        #[cfg(target_os = "linux")]
+        if limit::on() && creds.contains_key("expires") {
+            bail!("--disk-wait takes no credential file with an expires line, as that is read again on the way: give the credentials on standard input (SBCLOUD_CREDS=-); nothing was sent");
+        }
         let renewed = creds.contains_key("expires").then(|| access::Source::File(PathBuf::from(&path)));
         (creds, renewed)
     };
@@ -1202,11 +1207,15 @@ fn may_be_written(became: u16) -> bool {
 
 /// The write of HEAD was sent, and nothing says what came of it.
 #[derive(Debug)]
-struct HeadUnknown(String);
+struct HeadUnknown {
+    text: String,
+    /// What came of the write
+    by: Option<Refusal>,
+}
 
 impl std::fmt::Display for HeadUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -1734,7 +1743,9 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
                 Ok(true)
             }
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
-            Err(e) if may_be_written(HEAD_WRITE.load(std::sync::atomic::Ordering::SeqCst)) => Err(HeadUnknown(format!("HEAD write: {e}")).into()),
+            Err(e) if may_be_written(HEAD_WRITE.load(std::sync::atomic::Ordering::SeqCst)) => {
+                Err(HeadUnknown { text: format!("HEAD write: {e}"), by: refusal::Cause::by(&e) }.into())
+            },
             Err(e) => Err(said!(e, "HEAD write: {e}")),
         }
     })
@@ -3827,7 +3838,7 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
         Some(Refusal::Local(Some(p))) if !full.contains(&*p.to_string_lossy()) => format!("sb-cloud: {full} ({})", plain_path(&refusal::full(p).to_string_lossy())),
         _ => format!("sb-cloud: {full}"),
     };
-    if let Some(why) = ended_why(e, &by) {
+    if let Some(why) = ended_why(e, &by, access::over()) {
         out.put("ended", why);
     }
     // (the files: only on stdout, the list or the plain summary; the message above names none)
@@ -3871,18 +3882,18 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
 }
 
 /// For whoever runs this program, as `ended`: "access" (it ended and wasn't renewed: go on with new access), "refused" (the
-/// storage refused the credentials), "line" (the storage wasn't reached, or too slowly: later). None: anything else.
-fn ended_why(e: &anyhow::Error, by: &Option<Refusal>) -> Option<&'static str> {
-    if matches!(by, Some(Refusal::Local(_))) || local_class(e).is_some() {
-        None
-    } else if access::over() {
-        Some("access")
-    } else if by.is_some() {
-        Some("refused")
-    } else {
-        // (after the last retry the library calls a failure that may pass "persistent")
-        let passing = |e: &(dyn std::error::Error + 'static)| e.downcast_ref::<opendal::Error>().is_some_and(|e| e.is_temporary() || e.is_persistent());
-        (s3::line_failed() || e.chain().any(passing)).then_some("line")
+/// storage refused the credentials), "line" (the storage wasn't reached, or too slowly: later). None: anything else. By the
+/// error that ended the command alone: `over`, that some request was given up for want of access, only tells more of a
+/// request that this error is about.
+fn ended_why(e: &anyhow::Error, by: &Option<Refusal>, over: bool) -> Option<&'static str> {
+    match by {
+        _ if local_class(e).is_some() => None,
+        Some(Refusal::Storage(_)) => Some("refused"),
+        // (a request may have run out of time while it waited for access)
+        Some(Refusal::Unsent | Refusal::Unanswered) if over => Some("access"),
+        Some(Refusal::Unanswered) => Some("line"),
+        // (Unsent, and it isn't over: the credential file here can't be read)
+        Some(Refusal::Unsent | Refusal::Local(_)) | None => None,
     }
 }
 
@@ -14358,6 +14369,23 @@ mod new_volume_password_tests {
         assert_eq!(first_gone(["base", "new"], |_| Ok(true)).unwrap(), None);
         assert!(first_gone(["base", "new"], |i| if i == "base" { Ok(true) } else { failed() }).is_err());
         assert!(first_gone(["base", "new"], |_| failed()).is_err());
+    }
+
+    #[test]
+    fn why_a_command_ended_goes_by_its_own_error() {
+        let asked = |message: &str| opendal::Error::new(opendal::ErrorKind::Unexpected, message.to_string());
+        let (away, unsent) = (asked("send http request").set_temporary(), asked("signing http request"));
+        let io = |errno| anyhow::Error::from(std::io::Error::from_raw_os_error(errno)).context("a folder");
+        let refused = opendal::Error::new(opendal::ErrorKind::PermissionDenied, "refused");
+        let unknown = HeadUnknown { text: "HEAD write".into(), by: refusal::Cause::by(&away) };
+        // (each with no request given up for want of access, and after one was: an error of this machine is none of them)
+        for (e, not, over) in [(said!(away, "HEAD: {away}"), Some("line"), Some("access")), (unknown.into(), Some("line"), Some("access")),
+            (said!(unsent, "HEAD: {unsent}"), None, Some("access")), (said!(refused, "HEAD: {refused}"), Some("refused"), Some("refused")),
+            (anyhow!("no folder missing"), None, None), (io(20), None, None), (io(13), None, None), (io(28), None, None),
+            (Err::<(), _>(std::io::Error::from_raw_os_error(13)).at("can't open", Path::new("/d")).unwrap_err().into(), None, None)] {
+            let by = refusal::of(&e);
+            assert_eq!((ended_why(&e, &by, false), ended_why(&e, &by, true)), (not, over), "{e:#}");
+        }
     }
 
     #[test]

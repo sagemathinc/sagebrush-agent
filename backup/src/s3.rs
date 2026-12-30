@@ -57,11 +57,26 @@ const TRIES: u32 = 8;
 pub const BY_LINE_BYTES: u64 = 256 << 20;
 pub const BY_LINE_UPLOADS: usize = 8;
 
-/// Whether an upload was given up because the line was gone or too slow.
-static LINE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last words of a failed write whose request got no answer, or none in time; and of one that was never sent, since
+/// no credentials were there for it. (The library passes on the text alone.)
+pub const NOT_REACHED: &str = "the storage wasn't reached, or too slowly";
+pub const NO_ACCESS: &str = "there was no access to the storage";
 
-pub fn line_failed() -> bool {
-    LINE_FAILED.load(Ordering::SeqCst)
+/// Why a request failed: its kind, and which of the two it was, if it was one. (After its last retry a failure that may
+/// pass is called persistent.)
+fn cause(e: &opendal::Error) -> String {
+    if unsigned(e) {
+        format!("{}: {NO_ACCESS}", e.kind())
+    } else if e.is_temporary() || e.is_persistent() {
+        format!("{}: {NOT_REACHED}", e.kind())
+    } else {
+        e.kind().to_string()
+    }
+}
+
+/// Whether the request was never sent, as nothing could sign it.
+pub fn unsigned(e: &opendal::Error) -> bool {
+    e.message() == "signing http request"
 }
 
 fn runtime() -> &'static Runtime {
@@ -109,7 +124,7 @@ impl Default for UploadPlan {
 async fn write_new(op: &opendal::Operator, path: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
     match op.write_with(path, bytes).if_not_exists(true).await {
         Ok(_) => Ok(n),
-        Err(e) => after_failed_create(op, path, n, hashed, &e.kind().to_string()).await,
+        Err(e) => after_failed_create(op, path, n, hashed, &cause(&e)).await,
     }
 }
 
@@ -147,12 +162,12 @@ async fn one_try(op: &opendal::Operator, once: &opendal::Operator, path: &str, b
         Err(e) => e,
     };
     if e.is_temporary() {
-        return Err(Failed { why: format!("writing `{path}` failed in the S3 backend: {}", e.kind()), again: true });
+        return Err(Failed { why: format!("writing `{path}` failed in the S3 backend: {}", cause(&e)), again: true });
     }
     if create_only {
-        return after_failed_create(op, path, n, true, &e.kind().to_string()).await.map_err(|why| Failed { why, again: false });
+        return after_failed_create(op, path, n, true, &cause(&e)).await.map_err(|why| Failed { why, again: false });
     }
-    Err(Failed { why: format!("writing `{path}` failed in the S3 backend: {}", e.kind()), again: false })
+    Err(Failed { why: format!("writing `{path}` failed in the S3 backend: {}", cause(&e)), again: false })
 }
 
 /// The pack PUTs in flight. A pack's write returns once its PUT has a slot (at most `max` at once: the packer waits for
@@ -313,7 +328,7 @@ impl Uploads {
             // (the save's own deadline, if it has one, holds for every try)
             let r = match self.clone().gated("a pack upload", tokio::time::timeout(TRY, put())).await {
                 Ok(Ok(r)) => r.map_err(|f| (f, false)),
-                Ok(Err(_)) => Err((Failed { why: format!("a pack wasn't through in {} minutes: the line is too slow, or something else needs it", TRY.as_secs() / 60), again: true }, true)),
+                Ok(Err(_)) => Err((Failed { why: format!("a pack wasn't through in {} minutes: {NOT_REACHED}", TRY.as_secs() / 60), again: true }, true)),
                 Err(why) => Err((Failed { why, again: false }, false)),
             };
             self.learned(began, r.as_ref().map(|_| ()).map_err(|(_, late)| *late));
@@ -328,7 +343,6 @@ impl Uploads {
             }
             failed += if late { 3 } else { 1 };
             if !f.again || failed >= TRIES {
-                LINE_FAILED.fetch_or(f.again, Ordering::SeqCst);
                 return Err(f.why);
             }
             if !late {
@@ -629,7 +643,7 @@ impl WriteBackend for S3Backend {
                         let r = match r { Ok(_) => test_hooks::again(&op, &p, bytes, n, true).await, e => e };
                         return r;
                     }
-                    op.write(&p, bytes).await.map(|_| n).map_err(|e| format!("writing `{p}` failed in the S3 backend: {}", e.kind()))
+                    op.write(&p, bytes).await.map(|_| n).map_err(|e| format!("writing `{p}` failed in the S3 backend: {}", cause(&e)))
                 })
                 .map_err(|why| upload_err("Writing", &path, why));
         }
@@ -1102,7 +1116,7 @@ mod tests {
         assert!((180..600).contains(&took), "{took} s");
         // (far too slow for a pack: said after some tries, not never)
         let (r, _, took) = over(10_000, 0..0, 32, 40, 16 * MB);
-        assert!(r.unwrap_err().contains("the line is too slow"));
+        assert!(r.unwrap_err().ends_with(NOT_REACHED));
         assert!(took <= 3600, "{took} s");
     }
 

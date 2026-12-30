@@ -12820,6 +12820,24 @@ c=dict(l.strip().split("=",1) for l in open(sys.argv[1]) if "=" in l); c["expire
     echo "two $how" > A/x; g=$(gen); given 0 push A $how; rc=$?
     [ $rc = 1 ] && [ "$(gen)" = "$g" ] && grep -q '"ended": *"access"' out.txt || { cat out.txt err.txt; fail "push $how, the input closed: exit $rc"; return 1; }
   done
+  # what ended the command says why, not what the access came to meanwhile: a folder that isn't there, a file in its place
+  echo file > afile
+  for how in missing afile/x; do
+    given 0 push "$how" --plan; rc=$?
+    [ $rc != 0 ] && ! grep -q '"ended"' out.txt || { cat out.txt err.txt; fail "push $how, the input closed: exit $rc, and ended is there"; return 1; }
+  done
+  given 0 status A; rc=$?
+  [ $rc = 1 ] && grep -q '"ended": *"access"' out.txt || { cat out.txt err.txt; fail "status, the input closed: exit $rc"; return 1; }
+  # a storage that isn't there; and access in a file that has ended is waited for once, not once for each try
+  sed 's#^s3_endpoint=.*#s3_endpoint=https://127.0.0.1:9#' "$creds" > gone.creds
+  SBCLOUD_CREDS=$PWD/gone.creds $B --json status A > out.txt 2> err.txt; rc=$?
+  [ $rc = 1 ] && grep -q '"ended": *"line"' out.txt || { cat out.txt err.txt; fail "status without the storage: exit $rc"; return 1; }
+  { cat "$creds"; echo "expires=$(($(date +%s) - 9))"; } > old.creds; chmod 600 gone.creds old.creds
+  how=$SECONDS; SBCLOUD_CREDS=$PWD/old.creds $B --json status A > out.txt 2> err.txt; rc=$?; how=$((SECONDS - how))
+  [ $rc = 1 ] && [ $how -lt 80 ] && grep -q '"ended": *"access"' out.txt || { cat out.txt err.txt; fail "status with access that has ended: exit $rc after $how s"; return 1; }
+  # a file that is read again on the way isn't taken where a disk's time is limited
+  g=$(gen); echo three > A/x; SBCLOUD_CREDS=$PWD/old.creds $B --json push A --last-save u2 --disk-wait 20 > out.txt 2> err.txt; rc=$?
+  [ $rc = 1 ] && [ "$(gen)" = "$g" ] && grep -q "SBCLOUD_CREDS=-" err.txt || { cat out.txt err.txt; fail "--disk-wait with a file that is renewed: exit $rc"; return 1; }
   grep -q "secret_access_key" out.txt err.txt && { fail "the answer names what came on the input"; return 1; }
   return 0
 }

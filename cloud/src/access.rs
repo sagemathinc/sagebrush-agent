@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How long a request waits for the file to be renewed once its access has ended (a computer that slept: what renews it
-/// wakes up too).
+/// How long the requests wait together for access that has ended to be renewed (a computer that slept: what renews it
+/// wakes up too), from the first one that needed it.
 const WAIT: Duration = Duration::from_secs(60);
 /// Access that ends this soon isn't begun with, if a second look at the file may find better.
 const NEAR: i64 = 5;
@@ -53,9 +53,10 @@ pub struct Input {
 
 #[derive(Default)]
 struct Got {
+    /// The first line about access, or why it can't be used: the command begins with that one or not at all, whatever
+    /// has come after it by the time it's asked for.
+    first: Option<std::result::Result<Creds, String>>,
     newest: Option<Creds>,
-    /// a line that wasn't as it should be, before any that was
-    bad: Option<String>,
     closed: bool,
 }
 
@@ -71,8 +72,14 @@ impl Input {
             let read = whole.then(|| parse_line(&line));
             let mut st = to.st.lock().unwrap_or_else(|e| e.into_inner());
             match read {
-                Some(Ok(Some(c))) => st.newest = Some(c),
-                Some(Err(e)) if st.newest.is_none() => st.bad = Some(e.to_string()),
+                Some(Ok(Some(c))) => {
+                    st.first.get_or_insert_with(|| Ok(c.clone()));
+                    st.newest = Some(c);
+                }
+                Some(Err(e)) if st.first.is_none() => {
+                    st.first = Some(Err(e.to_string()));
+                    st.closed = true;
+                }
                 Some(_) => {}
                 None => st.closed = true,
             }
@@ -87,11 +94,11 @@ impl Input {
     /// What the first line says: waited for.
     pub fn first(&self) -> Result<Creds> {
         let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-        let (st, _) = self.cv.wait_timeout_while(st, WAIT, |g| g.newest.is_none() && g.bad.is_none() && !g.closed).unwrap_or_else(|e| e.into_inner());
-        match (&st.newest, &st.bad) {
-            (Some(c), _) => Ok(c.clone()),
-            (_, Some(why)) => bail!("{why}"),
-            _ => bail!("no credentials came on standard input; nothing was sent"),
+        let (st, _) = self.cv.wait_timeout_while(st, WAIT, |g| g.first.is_none() && !g.closed).unwrap_or_else(|e| e.into_inner());
+        match &st.first {
+            Some(Ok(c)) => Ok(c.clone()),
+            Some(Err(why)) => bail!("{why}"),
+            None => bail!("no credentials came on standard input; nothing was sent"),
         }
     }
 }
@@ -129,7 +136,7 @@ pub fn expires(creds: &BTreeMap<String, String>) -> anyhow::Result<Option<i64>> 
 
 /// The credentials that `from` has, asked for again whenever they are about to end.
 pub fn chain(from: Source, endpoint: String) -> ProvideCredentialChain<Credential> {
-    ProvideCredentialChain::new().push(Renewed { from, endpoint, ended: Mutex::new(None) })
+    ProvideCredentialChain::new().push(Renewed { from, endpoint, waits: Mutex::new(None) })
 }
 
 fn unix_now() -> i64 {
@@ -140,8 +147,18 @@ struct Renewed {
     from: Source,
     /// The endpoint the command began with: a renewal can't send it elsewhere on the way.
     endpoint: String,
-    /// Waited for in vain: when it ended, as said then. The requests after it don't each wait as long again.
-    ended: Mutex<Option<Option<i64>>>,
+    /// The end of the access that is waited for, and since when: one wait for all requests, also for one that is made
+    /// again after it ran out of time in it.
+    waits: Mutex<Option<(Option<i64>, tokio::time::Instant)>>,
+}
+
+/// What there is for a request now.
+enum Now {
+    Held(Credential),
+    /// Nothing that still holds: when it ended, if that is known, and why the file can't be read, if that is it.
+    Not(Option<i64>, Option<String>),
+    /// Nobody is there to renew it.
+    Closed,
 }
 
 impl std::fmt::Debug for Renewed {
@@ -151,23 +168,31 @@ impl std::fmt::Debug for Renewed {
 }
 
 impl Renewed {
-    /// What is given now: the credentials, if they still hold, and when they end. None: nobody is there to renew them.
-    fn read(&self) -> Option<(Option<Credential>, Option<i64>)> {
+    /// What is given now, by `until` at the latest.
+    async fn read(&self, until: tokio::time::Instant) -> Now {
         let c = match &self.from {
-            // (a file that can't be read, or isn't whole, isn't renewed yet)
-            Source::File(path) => std::fs::read_to_string(path).ok().and_then(|t| parse_creds(&t).ok()).filter(|c| c.contains_key("expires")),
+            Source::File(path) => {
+                // (on a thread of its own: a disk that doesn't answer holds up no other request)
+                let path = path.clone();
+                match tokio::time::timeout_at(until, tokio::task::spawn_blocking(move || std::fs::read_to_string(path))).await {
+                    // (one that isn't whole isn't renewed yet)
+                    Ok(Ok(Ok(t))) => parse_creds(&t).ok().filter(|c| c.contains_key("expires")),
+                    Ok(Ok(Err(e))) => return Now::Not(None, Some(e.to_string())),
+                    _ => return Now::Not(None, Some("the disk doesn't answer".into())),
+                }
+            }
             Source::Input(input) => {
                 let st = input.st.lock().unwrap_or_else(|e| e.into_inner());
                 if st.closed {
-                    return None;
+                    return Now::Closed;
                 }
                 st.newest.clone()
             }
         };
-        let Some(c) = c else { return Some((None, None)) };
+        let Some(c) = c else { return Now::Not(None, None) };
         let (end, now) = (expires(&c).ok().flatten(), unix_now());
         if c["s3_endpoint"] != self.endpoint || end.is_some_and(|end| end <= now + NEAR) {
-            return Some((None, end));
+            return Now::Not(end, None);
         }
         // (the signer keeps what holds for 2 minutes more, and asks again for anything less. The input is in memory, and
         //  may be closed by now: it is asked for every request)
@@ -175,15 +200,14 @@ impl Renewed {
             Source::File(_) => end,
             Source::Input(_) => Some(end.unwrap_or(i64::MAX).min(now + 60)),
         };
-        let Some(Ok(until)) = until.map(Timestamp::from_second) else { return Some((None, end)) };
+        let Some(Ok(until)) = until.map(Timestamp::from_second) else { return Now::Not(end, None) };
         // (parse_creds and parse_line have kept each out of the output)
-        let held = Credential {
+        Now::Held(Credential {
             access_key_id: c["access_key_id"].clone(),
             secret_access_key: c["secret_access_key"].clone(),
             session_token: c.get("session_token").cloned(),
             expires_in: Some(until),
-        };
-        Some((Some(held), end))
+        })
     }
 }
 
@@ -191,30 +215,42 @@ impl ProvideCredential for Renewed {
     type Credential = Credential;
 
     async fn provide_credential(&self, _: &Context) -> reqsign_core::Result<Option<Credential>> {
-        let start = tokio::time::Instant::now();
+        let mut since = tokio::time::Instant::now();
         loop {
-            let Some((held, end)) = self.read() else {
-                if !OVER.swap(true, Ordering::SeqCst) {
-                    say_err("sb-cloud: standard input was closed, and with it the access to the storage: nothing more is asked of it");
+            let (end, unread) = match self.read(since + WAIT).await {
+                Now::Held(c) => {
+                    *self.waits.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    OVER.store(false, Ordering::SeqCst);
+                    return Ok(Some(c));
                 }
-                return Ok(None);
+                Now::Closed => {
+                    if !OVER.swap(true, Ordering::SeqCst) {
+                        say_err("sb-cloud: standard input was closed, and with it the access to the storage: nothing more is asked of it");
+                    }
+                    return Ok(None);
+                }
+                Now::Not(end, unread) => (end, unread),
             };
             {
-                let mut ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
-                if held.is_some() {
-                    *ended = None;
-                    OVER.store(false, Ordering::SeqCst);
-                    return Ok(held);
+                let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+                since = match *waits {
+                    Some((e, since)) if e == end => since,
+                    // (what can't be read says no end: a wait that has begun goes on)
+                    Some((_, since)) if unread.is_some() => since,
+                    _ => waits.insert((end, since)).1,
+                };
+            }
+            if since.elapsed() >= WAIT {
+                match unread {
+                    // (no word about the access itself)
+                    Some(why) => say_err(&format!("sb-cloud: the credential file can't be read ({why})")),
+                    None => {
+                        if !OVER.swap(true, Ordering::SeqCst) {
+                            say_err("sb-cloud: the access to the storage ended and wasn't renewed within a minute: run the command again once it is");
+                        }
+                    }
                 }
-                if *ended == Some(end) {
-                    return Ok(None);
-                }
-                if start.elapsed() >= WAIT {
-                    *ended = Some(end);
-                    OVER.store(true, Ordering::SeqCst);
-                    say_err("sb-cloud: the access to the storage ended and wasn't renewed within a minute: run the command again once it is");
-                    return Ok(None);
-                }
+                return Ok(None);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -326,6 +362,18 @@ mod tests {
             op.read("HEAD").await.unwrap_err();
             assert!(start.elapsed().as_secs() < 65, "{:?}", start.elapsed());
             assert!(b.who().is_empty(), "nothing was sent with access that had ended");
+            // (another end is another wait, and one for all: a request that is given up and made again goes on with it)
+            b.write("unitended", -2, &b.at);
+            let start = tokio::time::Instant::now();
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(25), op.read("HEAD")).await.unwrap_err();
+            }
+            let (one, two) = tokio::join!(op.read("HEAD"), op.stat("HEAD"));
+            assert!(one.is_err() && two.is_err() && (59..65).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+            // (a file that is gone is waited for as long, once)
+            std::fs::remove_file(b.dir.join("creds")).unwrap();
+            op.read("HEAD").await.unwrap_err();
+            assert!(start.elapsed().as_secs() < 65 && b.who().is_empty(), "{:?}", start.elapsed());
             // (renewed after all: it goes on)
             b.write("unitatlast", 3600, &b.at);
             op.read("HEAD").await.unwrap();
@@ -397,6 +445,23 @@ mod tests {
             let e = Input::listen(std::io::Cursor::new(text)).first().unwrap_err().to_string();
             assert!(e.contains(why) && !e.contains("SOMESECRET"), "{text:?}: {e}");
         }
+    }
+
+    #[test]
+    fn the_first_line_about_access_decides_however_late_it_is_asked_for() {
+        let line = |id: &str, at: &str| format!("{{\"access_key_id\":\"{id}\",\"secret_access_key\":\"secret-of-{id}\",\"s3_endpoint\":\"{at}\"}}\n");
+        // (all of it is read before the first is asked for)
+        let read = |text: String| {
+            let input = Input::listen(std::io::Cursor::new(text));
+            while !input.st.lock().unwrap().closed { std::thread::sleep(Duration::from_millis(1)) }
+            input
+        };
+        let input = read(format!("not JSON\n{}", line("latergood", "here")));
+        assert!(input.first().unwrap_err().to_string().contains("aren't a line of JSON"));
+        assert!(input.st.lock().unwrap().newest.is_none(), "nothing after it is taken");
+        let input = read(format!("{{\"other\":1}}\n{}{}", line("firstkey", "here"), line("secondkey", "elsewhere")));
+        assert_eq!((input.first().unwrap()["access_key_id"].as_str(), input.first().unwrap()["s3_endpoint"].as_str()), ("firstkey", "here"));
+        assert_eq!(input.st.lock().unwrap().newest.as_ref().unwrap()["access_key_id"], "secondkey", "a renewal, to be held against the first");
     }
 
     #[test]

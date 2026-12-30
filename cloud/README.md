@@ -19,7 +19,12 @@ $B push ~/some-folder --plan && $B push ~/some-folder
 ```
 
 The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at runtime only, never printed, and never
-put on a command line. Temporary credentials add a `session_token` line. The token, the secret and the access key id
+put on a command line. Temporary credentials add a `session_token` line, and may add `expires=<unix seconds>`, by this
+computer's clock: the file is then read again before that time, so whoever writes it renews it while a command runs
+(at least 2 minutes ahead, whole, by renaming a new file into place, with the same endpoint). `SBCLOUD_CREDS=-` takes them from standard input instead, so that they are in no file: one line of
+JSON with the same names, and another whenever they are renewed; closed, nothing more is asked of the storage. With `--json`,
+`ended` says why a command stopped short: `access` (it ended and wasn't renewed), `refused` (the credentials) or `line` (the
+storage wasn't reached, or too slowly). The token, the secret and the access key id
 are redacted from every message, and a value with a control character or any non-printable byte is refused when the
 file is read. A file that its group or others can read draws a warning. When S3 refuses the credentials, the command
 exits 1 and says so: expired or invalid, outside the credential's scope or revoked, or with no reason given. It never

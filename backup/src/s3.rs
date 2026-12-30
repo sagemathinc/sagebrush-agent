@@ -44,6 +44,26 @@ pub const IN_FLIGHT_BYTES: u64 = 768 << 20;
 pub const IN_FLIGHT_MIB_MIN: u64 = 64;
 pub const IN_FLIGHT_MIB_MAX: u64 = 1024;
 
+/// How packs go up where the line may be slow ([`UploadPlan::by_line`]). A store may cut an upload off after some minutes
+/// (sb-store: 9), so what is on its way at once has to fit the line: START uploads at first, one more whenever a pack took
+/// less than QUICK, half as many when one took longer than SLOW, and only one after a pack that wasn't through in TRY. So
+/// about QUICK's worth of the line is on its way, at most BY_LINE_BYTES. A pack that failed waits for a place and goes
+/// again, TRIES times without any pack getting through in between.
+const START: usize = 2;
+const QUICK: Duration = Duration::from_secs(10);
+const SLOW: Duration = Duration::from_secs(60);
+const TRY: Duration = Duration::from_secs(8 * 60);
+const TRIES: u32 = 8;
+pub const BY_LINE_BYTES: u64 = 256 << 20;
+pub const BY_LINE_UPLOADS: usize = 8;
+
+/// Whether an upload was given up because the line was gone or too slow.
+static LINE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn line_failed() -> bool {
+    LINE_FAILED.load(Ordering::SeqCst)
+}
+
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime"))
@@ -71,11 +91,13 @@ pub struct UploadPlan {
     /// and a retry after a lost answer is safe. The same-size rule holds only where a name is a content hash (the
     /// repository's packs, index files, snapshots and keys), never for the config. See [`write_new`].
     pub create_only: bool,
+    /// As many uploads at once as the line carries, up to `uploads` (see [`START`]); else always `uploads`.
+    pub by_line: bool,
 }
 
 impl Default for UploadPlan {
     fn default() -> Self {
-        Self { uploads: UPLOADS_DEFAULT, max_bytes: IN_FLIGHT_BYTES, deadline: None, create_only: false }
+        Self { uploads: UPLOADS_DEFAULT, max_bytes: IN_FLIGHT_BYTES, deadline: None, create_only: false, by_line: false }
     }
 }
 
@@ -117,6 +139,22 @@ async fn already_written(op: &opendal::Operator, path: &str, n: u64, why: &str) 
     }
 }
 
+/// One try of a pack's PUT, by `once` (which doesn't retry): a failure that may pass is for the caller to repeat. One
+/// whose answer was lost may be stored: the next try finds it there, and (create-only) takes it as its own.
+async fn one_try(op: &opendal::Operator, once: &opendal::Operator, path: &str, bytes: Vec<bytes::Bytes>, n: u64, create_only: bool) -> std::result::Result<u64, Failed> {
+    let e = match once.write_with(path, bytes).if_not_exists(create_only).await {
+        Ok(_) => return Ok(n),
+        Err(e) => e,
+    };
+    if e.is_temporary() {
+        return Err(Failed { why: format!("writing `{path}` failed in the S3 backend: {}", e.kind()), again: true });
+    }
+    if create_only {
+        return after_failed_create(op, path, n, true, &e.kind().to_string()).await.map_err(|why| Failed { why, again: false });
+    }
+    Err(Failed { why: format!("writing `{path}` failed in the S3 backend: {}", e.kind()), again: false })
+}
+
 /// The pack PUTs in flight. A pack's write returns once its PUT has a slot (at most `max` at once: the packer waits for
 /// one, so the bytes in flight stay bounded); every other write (index, snapshot, key, config) and every delete first
 /// waits for all of them and fails if any failed. So an index or a snapshot is written only after every pack before it
@@ -129,12 +167,28 @@ pub struct Uploads {
     max: usize,
     max_bytes: u64,
     deadline: Option<Instant>,
+    by_line: bool,
     done: AtomicU64,
+}
+
+/// Why one try of an upload failed, and whether another may do.
+#[derive(Clone, Debug)]
+struct Failed {
+    why: String,
+    again: bool,
 }
 
 #[derive(Debug, Default)]
 struct UpState {
+    /// the packs taken from the packer and not stored yet
     in_flight: usize,
+    /// those of them that are being sent (by_line: the others wait to go again)
+    sending: usize,
+    /// how many may be, and since when (a try that began before says nothing of it)
+    limit: usize,
+    since: Option<tokio::time::Instant>,
+    /// packs stored so far
+    stored: u64,
     bytes: u64,
     peak: usize,
     failed: Option<String>,
@@ -142,7 +196,9 @@ struct UpState {
 
 impl Uploads {
     pub fn new(plan: UploadPlan) -> Self {
-        Self { st: Mutex::new(UpState::default()), cv: Condvar::new(), max: plan.uploads.clamp(1, UPLOADS_MAX), max_bytes: plan.max_bytes.max(1), deadline: plan.deadline, done: AtomicU64::new(0) }
+        let max = plan.uploads.clamp(1, UPLOADS_MAX);
+        let limit = if plan.by_line { START.min(max) } else { max };
+        Self { st: Mutex::new(UpState { limit, ..UpState::default() }), cv: Condvar::new(), max, max_bytes: plan.max_bytes.max(1), deadline: plan.deadline, by_line: plan.by_line, done: AtomicU64::new(0) }
     }
 
     /// The bytes of the packs stored so far: only ever grows (a pack counts once its PUT succeeded).
@@ -178,7 +234,7 @@ impl Uploads {
             if self.past_deadline() {
                 return Err("the save's deadline passed".to_string());
             }
-            if st.in_flight == 0 || (st.in_flight < self.max && st.bytes + n <= self.max_bytes) {
+            if st.in_flight == 0 || (st.in_flight < st.limit && st.bytes + n <= self.max_bytes) {
                 st.in_flight += 1;
                 st.bytes += n;
                 st.peak = st.peak.max(st.in_flight);
@@ -230,6 +286,104 @@ impl Uploads {
         Ok(())
     }
 
+    /// As [`Uploads::start`], for a line that may be slow: `put` makes one try. One that failed for a reason that may pass
+    /// goes again, once it has a place among those that the line carries.
+    fn start_by_line<P, F>(self: &Arc<Self>, n: u64, put: P) -> std::result::Result<(), String>
+    where
+        P: Fn() -> F + Send + 'static,
+        F: Future<Output = std::result::Result<u64, Failed>> + Send + 'static,
+    {
+        self.acquire(n)?;
+        let me = self.clone();
+        runtime().spawn(async move {
+            let r = me.clone().tries(put).await;
+            me.finish(n, r);
+        });
+        Ok(())
+    }
+
+    async fn tries<P, F>(self: Arc<Self>, put: P) -> std::result::Result<u64, String>
+    where
+        P: Fn() -> F,
+        F: Future<Output = std::result::Result<u64, Failed>>,
+    {
+        let (mut failed, mut seen) = (0, self.stored());
+        loop {
+            let began = self.place().await?;
+            // (the save's own deadline, if it has one, holds for every try)
+            let r = match self.clone().gated("a pack upload", tokio::time::timeout(TRY, put())).await {
+                Ok(Ok(r)) => r.map_err(|f| (f, false)),
+                Ok(Err(_)) => Err((Failed { why: format!("a pack wasn't through in {} minutes: the line is too slow, or something else needs it", TRY.as_secs() / 60), again: true }, true)),
+                Err(why) => Err((Failed { why, again: false }, false)),
+            };
+            self.learned(began, r.as_ref().map(|_| ()).map_err(|(_, late)| *late));
+            let (f, late) = match r {
+                Ok(n) => return Ok(n),
+                Err(x) => x,
+            };
+            // (tries count from the last pack that got through, whichever it was. One that ran out of time counts for three)
+            let now = self.stored();
+            if now != seen {
+                (failed, seen) = (0, now);
+            }
+            failed += if late { 3 } else { 1 };
+            if !f.again || failed >= TRIES {
+                LINE_FAILED.fetch_or(f.again, Ordering::SeqCst);
+                return Err(f.why);
+            }
+            if !late {
+                tokio::time::sleep(Duration::from_secs(1 << failed.min(6))).await;
+            }
+        }
+    }
+
+    fn stored(&self) -> u64 {
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).stored
+    }
+
+    /// Wait until one more may be sent: when that was. An error once another upload has failed for good.
+    async fn place(&self) -> std::result::Result<tokio::time::Instant, String> {
+        loop {
+            {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(f) = &st.failed {
+                    return Err(f.clone());
+                }
+                if self.past_deadline() {
+                    return Err("the save's deadline passed".to_string());
+                }
+                if st.sending < st.limit {
+                    st.sending += 1;
+                    return Ok(tokio::time::Instant::now());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// What a try that began at `began` says of the line: it got through, failed, or (true) ran out of time.
+    fn learned(&self, began: tokio::time::Instant, r: std::result::Result<(), bool>) {
+        let (now, mut st) = (tokio::time::Instant::now(), self.st.lock().unwrap_or_else(|e| e.into_inner()));
+        let (took, full) = (now - began, st.sending >= st.limit);
+        st.sending -= 1;
+        st.stored += u64::from(r.is_ok());
+        let limit = match r {
+            Err(true) => 1,
+            // (several that were on their way together say it once)
+            _ if st.since.is_some_and(|t| began < t) => st.limit,
+            Err(false) => st.limit / 2,
+            Ok(()) if took > SLOW => st.limit / 2,
+            Ok(()) if took < QUICK && full => st.limit + 1,
+            Ok(()) => st.limit,
+        }
+        .clamp(1, self.max);
+        if limit < st.limit {
+            st.since = Some(now);
+        }
+        st.limit = limit;
+        self.cv.notify_all();
+    }
+
     /// One upload as it runs on the runtime (`gated`): its result, or the deadline's error.
     async fn guarded<F>(self: Arc<Self>, put: F) -> std::result::Result<u64, String>
     where
@@ -273,6 +427,8 @@ pub struct S3Backend {
     operator: Operator,
     /// The same operator, async: a pack's PUT runs on the runtime while the packer goes on (Uploads).
     put: opendal::Operator,
+    /// The same without the library's own retries: by_line, a try that failed gives its place up first.
+    once: opendal::Operator,
     uploads: Arc<Uploads>,
     location: String,
     /// Writes are create-only and removals refused (UploadPlan::create_only).
@@ -286,6 +442,11 @@ impl S3Backend {
     }
 
     pub fn new(d: &Destination, plan: UploadPlan) -> Result<Self> {
+        Self::with(d, plan, |b| b)
+    }
+
+    /// As [`S3Backend::new`], and `access` may say where the credentials come from (those that are renewed on the way).
+    pub fn with(d: &Destination, plan: UploadPlan, access: impl FnOnce(opendal::services::S3) -> opendal::services::S3) -> Result<Self> {
         let client = http_client(d.plain_http)?;
         let context = OperationContext::new().with_http_transport(HttpTransporter::new(ReqwestTransport::new(client)));
         // A typed builder, not a string-keyed option map: nothing from the person's config reaches OpenDAL except
@@ -303,14 +464,14 @@ impl S3Backend {
         if let Some(t) = &d.session_token {
             builder = builder.session_token(t);
         }
-        let op = opendal::Operator::new(builder)
+        let once = opendal::Operator::new(access(builder))
             .map_err(|e| Fail::new("destination_refused", format!("couldn't configure the S3 destination: {}", e.kind())))?
-            .with_context(context)
-            .layer(RetryLayer::new().with_max_times(RETRIES).with_jitter());
+            .with_context(context);
+        let op = once.clone().layer(RetryLayer::new().with_max_times(RETRIES).with_jitter());
         let _guard = runtime().enter();
         let put = op.clone();
         let operator = Operator::new(op).map_err(|e| Fail::new("destination_refused", format!("couldn't open the S3 destination: {}", e.kind())))?;
-        Ok(Self { operator, put, uploads: Arc::new(Uploads::new(plan)), location: format!("s3:{}/{}", d.bucket, d.prefix), create_only: plan.create_only })
+        Ok(Self { operator, put, once, uploads: Arc::new(Uploads::new(plan)), location: format!("s3:{}/{}", d.bucket, d.prefix), create_only: plan.create_only })
     }
 
     fn path(tpe: FileType, id: &Id) -> String {
@@ -423,6 +584,34 @@ impl WriteBackend for S3Backend {
             let (op, p, create_only) = (self.put.clone(), path.clone(), self.create_only);
             #[cfg(feature = "test-upload-hooks")]
             let (fail, delay) = test_hooks::next_pack();
+            if self.uploads.by_line {
+                let once = self.once.clone();
+                return self
+                    .uploads
+                    .start_by_line(n, move || {
+                        let (op, once, p, bytes) = (op.clone(), once.clone(), p.clone(), bytes.clone());
+                        async move {
+                            #[cfg(feature = "test-upload-hooks")]
+                            {
+                                tokio::time::sleep(delay).await;
+                                if fail {
+                                    return Err(Failed { why: format!("writing `{p}` failed in the S3 backend: SB_TEST_FAIL_PACK"), again: false });
+                                }
+                                test_hooks::before_create(&op, &p).await;
+                            }
+                            #[cfg(feature = "test-upload-hooks")]
+                            let twice = bytes.clone();
+                            let r = one_try(&op, &once, &p, bytes, n, create_only).await;
+                            #[cfg(feature = "test-upload-hooks")]
+                            let r = match r {
+                                Ok(_) if create_only => test_hooks::again(&op, &p, twice, n, true).await.map_err(|why| Failed { why, again: false }),
+                                r => r,
+                            };
+                            r
+                        }
+                    })
+                    .map_err(|why| upload_err("Writing", &path, why));
+            }
             return self
                 .uploads
                 .start(n, async move {
@@ -562,7 +751,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn plan(uploads: usize, deadline_ms: Option<u64>) -> UploadPlan {
-        UploadPlan { uploads, max_bytes: IN_FLIGHT_BYTES, deadline: deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms)), create_only: false }
+        UploadPlan { uploads, max_bytes: IN_FLIGHT_BYTES, deadline: deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms)), create_only: false, by_line: false }
     }
 
     /// A fake PUT: `n` bytes after `ms`, counting how many run at once.
@@ -631,7 +820,7 @@ mod tests {
     #[test]
     fn a_request_s_own_bytes_bound_holds() {
         const MIB: u64 = 1 << 20;
-        let up = Arc::new(Uploads::new(UploadPlan { uploads: 16, max_bytes: 64 * MIB, deadline: None, create_only: false }));
+        let up = Arc::new(Uploads::new(UploadPlan { uploads: 16, max_bytes: 64 * MIB, deadline: None, create_only: false, by_line: false }));
         let (live, most) = counters();
         for _ in 0..8 {
             up.start(30 * MIB, put(&live, &most, 30 * MIB, 20, false)).unwrap();
@@ -817,5 +1006,117 @@ mod tests {
         let _ = up.drain();
         watcher.join().unwrap();
         assert_eq!(up.done_bytes(), 39 * 100, "the failed pack's bytes never counted");
+    }
+
+    /// A line that carries `rate` bytes a second, shared by all that is on its way, to a store that cuts off what takes
+    /// 9 minutes. `down`: from when to when (seconds) every request fails at once.
+    struct Line {
+        rate: u64,
+        down: std::ops::Range<u64>,
+        start: tokio::time::Instant,
+        live: AtomicUsize,
+        most: AtomicUsize,
+        cut: AtomicUsize,
+    }
+
+    impl Line {
+        async fn put(self: Arc<Self>, n: u64) -> std::result::Result<u64, Failed> {
+            struct Off(Arc<Line>, bool);
+            impl Drop for Off {
+                fn drop(&mut self) {
+                    self.0.live.fetch_sub(1, Ordering::SeqCst);
+                    self.0.cut.fetch_add(usize::from(!self.1), Ordering::SeqCst);
+                }
+            }
+            self.most.fetch_max(self.live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let mut off = Off(self.clone(), false);
+            let (began, mut sent) = (tokio::time::Instant::now(), 0);
+            while sent < n {
+                if self.down.contains(&self.start.elapsed().as_secs()) {
+                    off.1 = true;
+                    return Err(Failed { why: "no line".into(), again: true });
+                }
+                if began.elapsed() >= Duration::from_secs(540) {
+                    return Err(Failed { why: "cut off".into(), again: true });
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sent += self.rate / self.live.load(Ordering::SeqCst) as u64;
+            }
+            off.1 = true;
+            Ok(n)
+        }
+    }
+
+    /// `packs` packs of `n` bytes over such a line, taken as the packer hands them out: how it ended, the line, the seconds.
+    fn over(rate: u64, down: std::ops::Range<u64>, uploads: usize, packs: usize, n: u64) -> (std::result::Result<(), String>, Arc<Line>, u64) {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+            let up = Arc::new(Uploads::new(UploadPlan { uploads, max_bytes: BY_LINE_BYTES, by_line: true, ..UploadPlan::default() }));
+            let line = Arc::new(Line { rate, down, start: tokio::time::Instant::now(), live: AtomicUsize::new(0), most: AtomicUsize::new(0), cut: AtomicUsize::new(0) });
+            let jobs: Vec<_> = (0..packs).map(|_| {
+                let (up, line) = (up.clone(), line.clone());
+                tokio::spawn(up.tries(move || line.clone().put(n)))
+            }).collect();
+            let mut r = Ok(());
+            for j in jobs {
+                if let Err(e) = j.await.unwrap() {
+                    up.st.lock().unwrap().failed.get_or_insert(e.clone());
+                    r = Err(e);
+                }
+            }
+            let took = line.start.elapsed().as_secs();
+            (r, line, took)
+        })
+    }
+
+    const MB: u64 = 1_000_000;
+
+    #[test]
+    fn a_slow_line_carries_a_big_save_and_nothing_is_cut_off() {
+        // (1 Mbit/s: 480 MB take 64 minutes at best)
+        let (r, line, took) = over(125_000, 0..0, 32, 30, 16 * MB);
+        r.unwrap();
+        assert_eq!(line.cut.load(Ordering::SeqCst), 0);
+        assert!((3840..3900).contains(&took), "{took} s");
+        // (packs of an older volume, 70 MB: two at once don't get through in time, one does)
+        let (r, line, _) = over(160_000, 0..0, 32, 6, 70 * MB);
+        r.unwrap();
+        assert!(line.cut.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[test]
+    fn a_fast_line_gets_all_the_uploads_of_the_plan() {
+        let (r, line, _) = over(1000 * MB, 0..0, 32, 600, 16 * MB);
+        r.unwrap();
+        assert_eq!(line.most.load(Ordering::SeqCst), 32);
+        let (r, line, _) = over(1000 * MB, 0..0, 4, 100, 16 * MB);
+        r.unwrap();
+        assert_eq!(line.most.load(Ordering::SeqCst), 4, "never more than the plan's");
+    }
+
+    #[test]
+    fn a_line_that_comes_back_is_waited_for_and_one_that_does_not_ends_the_save() {
+        let (r, _, _) = over(MB, 60..180, 32, 40, 16 * MB);
+        r.unwrap();
+        let (r, _, took) = over(MB, 60..u64::MAX, 32, 40, 16 * MB);
+        assert_eq!(r.unwrap_err(), "no line");
+        assert!((180..600).contains(&took), "{took} s");
+        // (far too slow for a pack: said after some tries, not never)
+        let (r, _, took) = over(10_000, 0..0, 32, 40, 16 * MB);
+        assert!(r.unwrap_err().contains("the line is too slow"));
+        assert!(took <= 3600, "{took} s");
+    }
+
+    #[test]
+    fn what_cannot_pass_is_not_tried_again() {
+        let up = Arc::new(Uploads::new(UploadPlan { by_line: true, ..UploadPlan::default() }));
+        let tried = Arc::new(AtomicUsize::new(0));
+        let t = tried.clone();
+        up.start_by_line(1, move || {
+            t.fetch_add(1, Ordering::SeqCst);
+            async { Err(Failed { why: "refused".into(), again: false }) }
+        }).unwrap();
+        assert_eq!(up.drain().unwrap_err(), "refused");
+        assert_eq!(tried.load(Ordering::SeqCst), 1);
+        assert!(up.start_by_line(1, || async { Ok(1) }).is_err(), "nothing begins after a failure");
     }
 }

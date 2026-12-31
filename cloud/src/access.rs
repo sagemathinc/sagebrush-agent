@@ -400,8 +400,9 @@ mod tests {
             op.read("HEAD").await.unwrap_err();
             assert!(start.elapsed().as_secs() < 65, "{:?}", start.elapsed());
             assert!(b.who().is_empty(), "nothing was sent with access that had ended");
-            // (another end is another wait, and one for all: a request that is given up and made again goes on with it)
-            b.write("unitended", -2, &b.at);
+            // (another end is another wait, and one for all: a request that is given up and made again goes on with it. An end an hour off:
+            // one a second off is the same as before, once the computer's clock has gone on by that)
+            b.write("unitended", -3600, &b.at);
             let start = tokio::time::Instant::now();
             for _ in 0..2 {
                 tokio::time::timeout(Duration::from_secs(25), op.read("HEAD")).await.unwrap_err();

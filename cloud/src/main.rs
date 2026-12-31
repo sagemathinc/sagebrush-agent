@@ -18,8 +18,8 @@ mod progress;
 mod limit;
 mod keyring;
 mod marker;
-// (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
-//  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
+// (the backup binary's config, error and redaction modules, shared as source. s3.rs is a file of our own, which began as a copy of its S3
+//  backend: a typed OpenDAL builder that never reads the AWS environment or metadata service, parallel pack uploads, retries)
 #[path = "../../backup/src/config.rs"]
 #[allow(dead_code)]
 mod config;
@@ -29,7 +29,6 @@ mod error;
 #[path = "../../backup/src/redact.rs"]
 #[allow(dead_code)]
 mod redact;
-#[path = "../../backup/src/s3.rs"]
 #[allow(dead_code)]
 mod s3;
 
@@ -5596,7 +5595,8 @@ mod out_tests {
         assert_eq!(head_answer(u64::MAX), HEAD_LONGEST);
     }
 
-    /// This client and the backup binary's have the same rules: built by the same calls but for the times, and both refuse the same.
+    /// This client, our S3 backend's and the backup binary's have the same rules: built by the same calls but for the times, and the two that
+    /// are in this program refuse the same.
     #[test]
     fn the_http_client_has_the_rules_of_the_backup_binarys() {
         let rules = |src: &str| {
@@ -5606,12 +5606,13 @@ mod out_tests {
                 .replace(".read_timeout(std::time::Duration::from_secs(600))", "")
         };
         let ours = rules(&include_str!("main.rs")[include_str!("main.rs").find("\nfn http_client(").unwrap()..]);
-        let theirs = include_str!("../../backup/src/s3.rs");
-        assert_eq!(ours, rules(&theirs[theirs.find("\npub fn http_client(").unwrap()..]));
+        for (which, s3) in [("cloud/src/s3.rs", include_str!("s3.rs")), ("backup/src/s3.rs", include_str!("../../backup/src/s3.rs"))] {
+            assert_eq!(ours, rules(&s3[s3.find("\npub fn http_client(").unwrap()..]), "{which}");
+        }
         assert_eq!(ours, ".redirect(reqwest::redirect::Policy::none()).https_only(!plain_http)");
         on_a_fast_clock(async {
             // (a redirect is the answer, not followed; plain http is refused before anything is sent)
-            for (which, client) in [("ours", http_client as fn(bool) -> Result<reqwest::Client>), ("theirs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
+            for (which, client) in [("main.rs", http_client as fn(bool) -> Result<reqwest::Client>), ("s3.rs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/x", l.local_addr().unwrap());
                 let to = url.clone();

@@ -51,7 +51,7 @@ opt-level = 2
 
 
 [features]
-# (the shared S3 backend's test-only hooks; never in a release build)
+# (the S3 backend's test-only hooks; never in a release build)
 test-loopback-http = []
 test-upload-hooks = []
 # (the local index's fault hooks for its live tests; never in a release build)

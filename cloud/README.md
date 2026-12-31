@@ -29,8 +29,9 @@ storage wasn't reached, or too slowly). The token, the secret and the access key
 are redacted from every message, and a value with a control character or any non-printable byte is refused when the
 file is read. A file that its group or others can read draws a warning. When S3 refuses the credentials, the command
 exits 1 and says so: expired or invalid, outside the credential's scope or revoked, or with no reason given. It never
-falls back to other credentials. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
-builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
+falls back to other credentials. The repository goes through an S3 backend of its own (`src/s3.rs`: a typed OpenDAL
+builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries), which began as a copy of
+the backup binary's `backup/src/s3.rs`: a repair in one of the two is looked at for the other.
 
 **A volume the browser wrote** (`v/<vid>/` in the bucket) is opened with `SBCLOUD_VID=<vid>` instead of
 `SBCLOUD_NAME`, read-only: `pull`, `ls`, `cat`, `log`, `diff` and `status` work; `init`, `push`, `sync`, `rm` and

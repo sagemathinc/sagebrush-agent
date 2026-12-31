@@ -23,10 +23,6 @@ libc = "=0.2.191"
 # The restore's digest list (launcher contract A2 r3.8.2 §4b): already in the tree through rustic_core, at this version.
 sha2 = "0.11.1"
 
-# (tests of slow lines: with a clock that they move)
-[dev-dependencies]
-tokio = { version = "1.49.0", default-features = false, features = ["rt", "time", "test-util"] }
-
 [features]
 # Tests only: allows an `http` endpoint on a loopback address (the SeaweedFS test server). Never in a release build:
 # without it, any endpoint that isn't https is refused.

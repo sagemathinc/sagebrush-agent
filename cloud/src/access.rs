@@ -451,7 +451,9 @@ mod tests {
             // (a pipe that nobody writes to: whoever opens it is held up, as by a disk that hangs)
             let creds = b.dir.join("creds");
             std::fs::remove_file(&creds).unwrap();
-            assert!(std::process::Command::new("mkfifo").arg(&creds).status().unwrap().success());
+            let at = std::ffi::CString::new(creds.to_str().unwrap()).unwrap();
+            // SAFETY: `at` is a string that ends in a zero, and lives until the call is over.
+            assert_eq!(unsafe { libc::mkfifo(at.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
             let _end = Written(creds.clone());
             // (the clock doesn't run by itself while a thread is held up)
             let start = tokio::time::Instant::now();

@@ -160,6 +160,7 @@ pub(crate) fn split(wait: Duration, ended: Answer) {
         .filter(|fd| *fd > 2).collect::<Vec<RawFd>>().into_iter().filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0).collect();
     let pipes = || -> std::io::Result<_> { Ok((std::io::pipe()?, std::io::pipe()?, std::io::pipe()?, std::io::pipe()?)) };
     let Ok((news, yes, out, err)) = pipes() else { return };
+    let on_input = std::env::var_os("SBCLOUD_CREDS").is_some_and(|v| v == "-");
     // SAFETY: calls to the system, on descriptors that are open; there is one thread, so the copy can do all that this one can.
     unsafe {
         let first = libc::getpid();
@@ -176,9 +177,12 @@ pub(crate) fn split(wait: Duration, ended: Answer) {
             if libc::getppid() != first {
                 libc::_exit(1);
             }
-            let none = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-            libc::dup2(none, 0);
-            libc::close(none);
+            // (the input is the worker's where the credentials come on it; the first process never reads it)
+            if !on_input {
+                let none = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                libc::dup2(none, 0);
+                libc::close(none);
+            }
             // (the caller's own outputs are the first process's alone: who reads them to the end doesn't wait for this one)
             libc::dup2(out.1.as_raw_fd(), 1);
             libc::dup2(err.1.as_raw_fd(), 2);

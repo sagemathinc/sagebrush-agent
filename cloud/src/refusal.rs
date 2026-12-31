@@ -1,5 +1,5 @@
 //! Who refused what a command ended with: the storage server (the credentials), or this machine's own system (a file or folder that
-//! this user may not read, write or enter). Decided by where the error comes from: its type, which every error that is worded anew here
+//! this user may not read, write or enter); or that the storage never answered. Decided by where the error comes from: its type, which every error that is worded anew here
 //! keeps ([`said!`]), and never by a word in its text: that has names of files in it.
 
 use rustic_core::LocalDestination;
@@ -12,6 +12,10 @@ pub(crate) enum Refusal {
     Storage(&'static str),
     /// The system here refused (EACCES, EPERM): at this path, as the error has it, when it is known.
     Local(Option<PathBuf>),
+    /// Nobody did: the storage wasn't reached, or gave no answer in time.
+    Unanswered,
+    /// Nobody did: the request wasn't sent, as there was no access to send it with.
+    Unsent,
 }
 
 /// An error in the words of this program, with who refused, if that was it.
@@ -182,10 +186,13 @@ fn by(e: &(dyn StdError + 'static)) -> Option<Refusal> {
         }
         // (what is below an answer of the storage, or a request that got none, is no refusal of a file)
         if let Some(e) = e.downcast_ref::<opendal::Error>() {
-            return answered(e).map(Refusal::Storage);
+            return asked(e);
         }
-        if let Some(e) = e.downcast_ref::<NotAllowed>() {
-            return Some(Refusal::Storage(e.0));
+        if let Some(e) = e.downcast_ref::<NotDone>() {
+            return Some(e.0.clone());
+        }
+        if let Some(e) = e.downcast_ref::<crate::HeadUnknown>() {
+            return e.by.clone();
         }
         if let Some(e) = e.downcast_ref::<crate::Refused>() {
             return Some(Refusal::Storage(reason(&e.to_string()).unwrap_or(NO_REASON)));
@@ -253,51 +260,69 @@ pub(crate) fn disk_failed(e: &rustic_core::RusticError) -> bool {
     false
 }
 
-/// A write that the storage refused: its answer comes as text from the backend, which knows no file of this machine.
+/// A write that the storage refused or never answered: that comes as text from the backend, which knows no file of this machine.
 #[derive(Debug)]
-struct NotAllowed(&'static str);
+struct NotDone(Refusal);
 
-impl std::fmt::Display for NotAllowed {
+impl std::fmt::Display for NotDone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the storage refused it")
+        f.write_str(match self.0 {
+            Refusal::Unanswered => crate::s3::NOT_REACHED,
+            Refusal::Unsent => crate::s3::NO_ACCESS,
+            _ => "the storage refused it",
+        })
     }
 }
 
-impl StdError for NotAllowed {}
+impl StdError for NotDone {}
 
-/// An error of the repository's storage backend, whose texts are all the storage's or its own: marked when the storage refused.
+/// An error of the repository's storage backend, whose texts are all the storage's or its own: marked when the storage refused, or didn't answer.
 pub(crate) fn of_storage(e: Box<rustic_core::RusticError>) -> Box<rustic_core::RusticError> {
     if e.source().is_some() {
         return e;
     }
-    match e.context_value("why").and_then(reason) {
-        Some(why) => e.attach_source(NotAllowed(why)),
+    let by = e.context_value("why").and_then(|why| match why {
+        _ if why.ends_with(crate::s3::NOT_REACHED) => Some(Refusal::Unanswered),
+        _ if why.ends_with(crate::s3::NO_ACCESS) => Some(Refusal::Unsent),
+        _ => reason(why).map(Refusal::Storage),
+    });
+    match by {
+        Some(by) => e.attach_source(NotDone(by)),
         None => e,
     }
 }
 
-/// `to`, an error made of `e` for the library: marked when the storage refused.
+/// `to`, an error made of `e` for the library: marked when the storage refused, or didn't answer.
 pub(crate) fn as_refused(e: &opendal::Error, to: Box<rustic_core::RusticError>) -> Box<rustic_core::RusticError> {
-    match answered(e) {
-        Some(why) => to.attach_source(NotAllowed(why)),
+    match asked(e) {
+        Some(by) => to.attach_source(NotDone(by)),
         None => to,
     }
 }
 
-/// Why the storage refused a read of the repository, the first one since [`refused_read`].
-static REFUSED_READ: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+/// Why a read of the repository's storage failed, the first one since [`refused_read`].
+static REFUSED_READ: std::sync::Mutex<Option<Refusal>> = std::sync::Mutex::new(None);
 
-/// A read of the repository's storage: that it was refused is kept, for a library call that only logs or lists its errors, as text.
+/// A read of the repository's storage: that it was refused, or not answered, is kept, for a library call that only logs or lists its errors, as text.
 pub(crate) fn of_read<T>(r: rustic_core::RusticResult<T>) -> rustic_core::RusticResult<T> {
-    if let Some(Refusal::Storage(why)) = r.as_ref().err().and_then(Cause::by) {
-        REFUSED_READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+    if let Some(by) = r.as_ref().err().and_then(Cause::by).filter(|by| !matches!(by, Refusal::Local(_))) {
+        REFUSED_READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(by);
     }
     r
 }
 
 /// Who refused a read of the repository since the last call of this one: it is called before the library's work and after it.
 pub(crate) fn refused_read() -> Option<Refusal> {
-    REFUSED_READ.lock().unwrap_or_else(|e| e.into_inner()).take().map(Refusal::Storage)
+    REFUSED_READ.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// What came of a request that failed: refused, not answered, or never sent. None: any other answer.
+fn asked(e: &opendal::Error) -> Option<Refusal> {
+    if crate::s3::unsigned(e) {
+        return Some(Refusal::Unsent);
+    }
+    // (after its last retry a failure that may pass is called persistent)
+    answered(e).map(Refusal::Storage).or_else(|| (e.is_temporary() || e.is_persistent()).then_some(Refusal::Unanswered))
 }
 
 /// An S3 refusal of the credentials themselves, said plainly (#1008): expired, invalid or unknown temporary
@@ -369,7 +394,30 @@ mod tests {
         // (no answer: a request that failed below)
         let e = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request").set_source(eacces());
         assert_eq!(of(&e.into()), None);
+        let e = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request").set_source(eacces()).set_temporary();
+        assert_eq!(of(&e.into()), Some(Refusal::Unanswered));
         assert_eq!(of(&opendal::Error::new(opendal::ErrorKind::NotFound, "keys/AccessDenied").into()), None);
+    }
+
+    #[test]
+    fn what_came_of_a_request_is_kept_however_it_is_said() {
+        use opendal::ErrorKind::Unexpected;
+        let error = |message: &str| opendal::Error::new(Unexpected, message.to_string());
+        let backend = |why: &str| rustic_core::RusticError::new(rustic_core::ErrorKind::Backend, "{why}.").attach_context("why", why);
+        for (e, by) in [(error("send http request").set_temporary(), Refusal::Unanswered), (error("send http request").set_temporary().set_persistent(), Refusal::Unanswered),
+            (error("signing http request").with_operation("read"), Refusal::Unsent)] {
+            let by = Some(by);
+            // (a read, one that the library only lists, HEAD's, and a write of the gate)
+            assert_eq!(as_refused(&e, backend("a write failed")).by(), by);
+            let read = said!(e, "HEAD: {e}").context("more");
+            assert_eq!((of(&read), of(&said!(read, "again: {read:#}"))), (by.clone(), by.clone()));
+            assert_eq!(of(&crate::HeadUnknown { by: e.by(), text: "HEAD write".into() }.into()), by);
+        }
+        // (a write of the backend, whose cause is text; a name in it is none)
+        for (why, by) in [(format!("writing `data/a` failed: {}", crate::s3::NOT_REACHED), Some(Refusal::Unanswered)), (format!("writing: {}", crate::s3::NO_ACCESS), Some(Refusal::Unsent)),
+            ("writing: PermissionDenied".into(), Some(Refusal::Storage(NO_REASON))), (format!("`{}` is a name", crate::s3::NOT_REACHED), None)] {
+            assert_eq!(of_storage(backend(&why)).by(), by, "{why}");
+        }
     }
 
     #[test]

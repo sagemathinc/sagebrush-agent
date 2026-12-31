@@ -18,8 +18,8 @@ mod progress;
 mod limit;
 mod keyring;
 mod marker;
-// (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
-//  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
+// (the backup binary's config, error and redaction modules, shared as source. s3.rs is a file of our own, which began as a copy of its S3
+//  backend: a typed OpenDAL builder that never reads the AWS environment or metadata service, parallel pack uploads, retries)
 #[path = "../../backup/src/config.rs"]
 #[allow(dead_code)]
 mod config;
@@ -29,13 +29,13 @@ mod error;
 #[path = "../../backup/src/redact.rs"]
 #[allow(dead_code)]
 mod redact;
-#[path = "../../backup/src/s3.rs"]
 #[allow(dead_code)]
 mod s3;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+mod access;
 mod repair;
 use repair::HeadProblem;
 mod retention;
@@ -332,39 +332,49 @@ struct Conf {
     vid: Option<String>,
     bucket: String,
     creds: BTreeMap<String, String>,
+    /// Where they are renewed from, if they are (see access.rs).
+    renewed: Option<access::Source>,
     password: String,
 }
 
-/// The credential file's key=value lines (or key: value). Values are trimmed of surrounding whitespace and quotes, and
-/// one with a control character or any other non-printable byte is refused, naming only its key: values go into HTTP
-/// headers, where a stray CR or LF must never reach the client (#1008). An empty `session_token` is as good as none.
+/// The credential file's key=value lines (or key: value). Values are trimmed of surrounding whitespace and quotes.
 fn parse_creds(text: &str) -> Result<BTreeMap<String, String>> {
     let mut creds = BTreeMap::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once(['=', ':']) {
-            let k = k.trim().to_string();
-            let v = v.trim().trim_matches(['"', '\'']).to_string();
-            // (each value kept out of the output as soon as it is read, before anything can fail or panic with it;
-            //  conf registers the three again, which is harmless)
-            if ["secret_access_key", "session_token", "access_key_id"].contains(&k.as_str()) {
-                redact::register(&v);
-            }
-            if v.chars().any(|c| c.is_control() || !(c.is_ascii_graphic() || c == ' ')) {
-                // (a key name the file shouldn't have isn't repeated: a malformed line could hold a secret there)
-                let name = if ["access_key_id", "secret_access_key", "session_token", "s3_endpoint"].contains(&k.as_str()) { k.as_str() } else { "a line" };
-                bail!("the credential file's {name} holds a control character or a non-printable byte; nothing was sent");
-            }
-            if k == "session_token" && v.is_empty() {
-                continue;
-            }
-            creds.insert(k, v);
+            put_cred(&mut creds, k.trim(), v.trim().trim_matches(['"', '\'']))?;
         }
     }
+    complete(creds)
+}
+
+/// One value of the credentials. One with a control character or any other non-printable byte is refused, naming only
+/// its key: values go into HTTP headers, where a stray CR or LF must never reach the client (#1008). An empty
+/// `session_token` is as good as none.
+fn put_cred(creds: &mut BTreeMap<String, String>, k: &str, v: &str) -> Result<()> {
+    // (each value kept out of the output as soon as it is read, before anything can fail or panic with it;
+    //  conf registers the three again, which is harmless)
+    if ["secret_access_key", "session_token", "access_key_id"].contains(&k) {
+        redact::register(v);
+    }
+    if v.chars().any(|c| c.is_control() || !(c.is_ascii_graphic() || c == ' ')) {
+        // (a key name the file shouldn't have isn't repeated: a malformed line could hold a secret there)
+        let name = if ["access_key_id", "secret_access_key", "session_token", "s3_endpoint"].contains(&k) { k } else { "a line" };
+        bail!("the credential file's {name} holds a control character or a non-printable byte; nothing was sent");
+    }
+    if !(k == "session_token" && v.is_empty()) {
+        creds.insert(k.to_string(), v.to_string());
+    }
+    Ok(())
+}
+
+fn complete(creds: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
     for k in ["access_key_id", "secret_access_key", "s3_endpoint"] {
         if !creds.contains_key(k) {
             bail!("the credential file lacks {k}");
         }
     }
+    access::expires(&creds)?;
     Ok(creds)
 }
 
@@ -383,8 +393,20 @@ fn warn_if_shared(path: &Path) {
 
 fn conf() -> Result<Conf> {
     let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
-    warn_if_shared(Path::new(&path));
-    let creds = parse_creds(&std::fs::read_to_string(&path).at("can't read the credential file", Path::new(&path))?)?;
+    let (creds, renewed) = if path == "-" {
+        let input = access::Input::listen(std::io::BufReader::new(std::io::stdin()));
+        (input.first()?, Some(access::Source::Input(input)))
+    } else {
+        warn_if_shared(Path::new(&path));
+        let creds = parse_creds(&std::fs::read_to_string(&path).at("can't read the credential file", Path::new(&path))?)?;
+        // (the file would be read again while a request is signed, where no limit holds for a disk here: see limit.rs)
+        #[cfg(target_os = "linux")]
+        if limit::on() && creds.contains_key("expires") {
+            bail!("--disk-wait takes no credential file with an expires line, as that is read again on the way: give the credentials on standard input (SBCLOUD_CREDS=-); nothing was sent");
+        }
+        let renewed = creds.contains_key("expires").then(|| access::Source::File(PathBuf::from(&path)));
+        (creds, renewed)
+    };
     // (none of them is ever shown: the access key id isn't secret, but nothing needs it in the output, #1008)
     for k in ["secret_access_key", "session_token", "access_key_id"] {
         if let Some(v) = creds.get(k) {
@@ -448,7 +470,7 @@ fn conf() -> Result<Conf> {
         }
     };
     let bucket = std::env::var("SBCLOUD_BUCKET").map_err(|_| anyhow!("set SBCLOUD_BUCKET"))?;
-    Ok(Conf { name, vid, bucket, creds, password })
+    Ok(Conf { name, vid, bucket, creds, renewed, password })
 }
 
 impl Conf {
@@ -700,10 +722,18 @@ impl Conf {
         redact::register(&d.secret_access_key);
         // (create-only: every object of the repository is written once and never replaced or removed by this client,
         //  and a retried PUT after a lost answer is taken as done, #1044; deletes only through the prune's gate)
-        let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
-        let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
+        // (as many uploads at once as the line carries: a storage that gives access for a while cuts off what takes longer)
+        let plan = s3::UploadPlan { create_only: true, by_line: true, uploads: s3::BY_LINE_UPLOADS, max_bytes: s3::BY_LINE_BYTES, ..s3::UploadPlan::default() };
+        let be = s3::S3Backend::with(&d, plan, |b| self.access(b)).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(prune::Guarded::new(be, gate, prune::ClockSrc::of(self))), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| said!(e, "{e}"))
+    }
+    /// Where a client's credentials come from: what was read at the start, or what renews it (access.rs).
+    fn access(&self, b: opendal::services::S3) -> opendal::services::S3 {
+        match &self.renewed {
+            Some(from) => b.credential_provider_chain(access::chain(from.clone(), self.creds["s3_endpoint"].clone())),
+            None => b,
+        }
     }
     fn op(&self) -> Result<opendal::Operator> {
         let b = opendal::services::S3::default()
@@ -723,7 +753,7 @@ impl Conf {
         let client = http_client(self.plain_http())?;
         let ctx = opendal::OperationContext::new()
             .with_http_transport(opendal::HttpTransporter::new(HeadWrites(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
-        Ok(opendal::Operator::new(b)?.with_context(ctx))
+        Ok(opendal::Operator::new(self.access(b))?.with_context(ctx))
     }
     fn creds(&self) -> Credentials {
         Credentials::password(&self.password)
@@ -933,10 +963,10 @@ impl<'a> Session<'a> {
         let op = c.op()?;
         let op2 = op.clone();
         let dir = if c.vid.is_some() { "" } else { "repo/" };
-        let c3 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+        let c3 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), renewed: c.renewed.clone(), password: c.password.clone() };
         let job = std::thread::spawn(move || read_head(&op2, dir, || committed_snapshots(&c3)));
         let repo_job = level.map(|level| {
-            let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+            let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), renewed: c.renewed.clone(), password: c.password.clone() };
             std::thread::spawn(move || c2.open_level(level, None))
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
@@ -1176,11 +1206,15 @@ fn may_be_written(became: u16) -> bool {
 
 /// The write of HEAD was sent, and nothing says what came of it.
 #[derive(Debug)]
-struct HeadUnknown(String);
+struct HeadUnknown {
+    text: String,
+    /// What came of the write
+    by: Option<Refusal>,
+}
 
 impl std::fmt::Display for HeadUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -1708,7 +1742,9 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
                 Ok(true)
             }
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
-            Err(e) if may_be_written(HEAD_WRITE.load(std::sync::atomic::Ordering::SeqCst)) => Err(HeadUnknown(format!("HEAD write: {e}")).into()),
+            Err(e) if may_be_written(HEAD_WRITE.load(std::sync::atomic::Ordering::SeqCst)) => {
+                Err(HeadUnknown { text: format!("HEAD write: {e}"), by: refusal::Cause::by(&e) }.into())
+            },
             Err(e) => Err(said!(e, "HEAD write: {e}")),
         }
     })
@@ -3801,6 +3837,9 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
         Some(Refusal::Local(Some(p))) if !full.contains(&*p.to_string_lossy()) => format!("sb-cloud: {full} ({})", plain_path(&refusal::full(p).to_string_lossy())),
         _ => format!("sb-cloud: {full}"),
     };
+    if let Some(why) = ended_why(e, &by, access::over()) {
+        out.put("ended", why);
+    }
     // (the files: only on stdout, the list or the plain summary; the message above names none)
     let line = e.downcast_ref::<FileReport>().map(|r| r.put(out));
     let code = if let Some(problem) = e.downcast_ref::<HeadProblem>() {
@@ -3839,6 +3878,22 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
         1
     };
     (code, said, line)
+}
+
+/// For whoever runs this program, as `ended`: "access" (it ended and wasn't renewed: go on with new access), "refused" (the
+/// storage refused the credentials), "line" (the storage wasn't reached, or too slowly: later). None: anything else. By the
+/// error that ended the command alone: `over`, that some request was given up for want of access, only tells more of a
+/// request that this error is about.
+fn ended_why(e: &anyhow::Error, by: &Option<Refusal>, over: bool) -> Option<&'static str> {
+    match by {
+        _ if local_class(e).is_some() => None,
+        Some(Refusal::Storage(_)) => Some("refused"),
+        // (a request may have run out of time while it waited for access)
+        Some(Refusal::Unsent | Refusal::Unanswered) if over => Some("access"),
+        Some(Refusal::Unanswered) => Some("line"),
+        // (Unsent, and it isn't over: the credential file here can't be read)
+        Some(Refusal::Unsent | Refusal::Local(_)) | None => None,
+    }
 }
 
 /// The class in `error` of a failure of this machine's own disks.
@@ -5480,7 +5535,7 @@ mod out_tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let creds = [("access_key_id", "unit-access-id"), ("secret_access_key", "unit-secret-key"), ("s3_endpoint", &format!("http://{}", l.local_addr().unwrap()))]
             .into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let c = Conf { name: "unit-http".into(), vid: None, bucket: "unit".into(), creds, password: String::new() };
+        let c = Conf { name: "unit-http".into(), vid: None, bucket: "unit".into(), creds, renewed: None, password: String::new() };
         let (asked, start) = (Asked::default(), tokio::time::Instant::now());
         let log = asked.clone();
         tokio::spawn(async move {
@@ -5540,7 +5595,8 @@ mod out_tests {
         assert_eq!(head_answer(u64::MAX), HEAD_LONGEST);
     }
 
-    /// This client and the backup binary's have the same rules: built by the same calls but for the times, and both refuse the same.
+    /// This client, our S3 backend's and the backup binary's have the same rules: built by the same calls but for the times, and the two that
+    /// are in this program refuse the same.
     #[test]
     fn the_http_client_has_the_rules_of_the_backup_binarys() {
         let rules = |src: &str| {
@@ -5550,12 +5606,13 @@ mod out_tests {
                 .replace(".read_timeout(std::time::Duration::from_secs(600))", "")
         };
         let ours = rules(&include_str!("main.rs")[include_str!("main.rs").find("\nfn http_client(").unwrap()..]);
-        let theirs = include_str!("../../backup/src/s3.rs");
-        assert_eq!(ours, rules(&theirs[theirs.find("\npub fn http_client(").unwrap()..]));
+        for (which, s3) in [("cloud/src/s3.rs", include_str!("s3.rs")), ("backup/src/s3.rs", include_str!("../../backup/src/s3.rs"))] {
+            assert_eq!(ours, rules(&s3[s3.find("\npub fn http_client(").unwrap()..]), "{which}");
+        }
         assert_eq!(ours, ".redirect(reqwest::redirect::Policy::none()).https_only(!plain_http)");
         on_a_fast_clock(async {
             // (a redirect is the answer, not followed; plain http is refused before anything is sent)
-            for (which, client) in [("ours", http_client as fn(bool) -> Result<reqwest::Client>), ("theirs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
+            for (which, client) in [("main.rs", http_client as fn(bool) -> Result<reqwest::Client>), ("s3.rs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/x", l.local_addr().unwrap());
                 let to = url.clone();
@@ -6818,17 +6875,18 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 /// The most a new volume's pack target grows to, data and tree alike (without a limit, rustic's targets grow with the
 /// square root of the repository's size, and data packs pass 95 MiB at about 4 TB). Each pack is one PUT, and a proxy in
-/// front of the storage may cap a request's body (a Cloudflare Worker: 100 MB on its Free and Pro plans).
+/// front of the storage may cap a request's body (a Cloudflare Worker: 100 MB on its Free and Pro plans) and its time: a pack
+/// has to get through a slow line within minutes, and one that didn't is sent again from its start.
 ///
 /// It is a target, not a bound: the packer adds a whole blob, then ends the pack if it has reached the target (or
 /// holds 10,000 blobs, or is 5 minutes old, which only make packs smaller). A data blob is a chunk, 8 MiB at most, so a
-/// data pack stays under about 73 MiB (64 + 8, and its header). A tree blob is a whole directory (its entries with
+/// data pack stays under about 17 MiB (8 + 8, and its header). A tree blob is a whole directory (its entries with
 /// their extended attributes, compressed), which nothing splits, so a tree pack holding a huge directory can be larger
 /// than any limit: 1,024 files, each with 3,840 random bytes of attributes and 28 links whose names sort far apart,
 /// make 111 MB.
 ///
 /// Set once, in the config a new repository is created with; an existing repository's config is never rewritten.
-const PACK_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
+const PACK_SIZE_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// The config options every new volume is created with (see [`PACK_SIZE_LIMIT`]).
 fn new_volume_config() -> ConfigOptions {
@@ -13103,7 +13161,7 @@ mod path_tests {
         use clap::CommandFactory;
         let verbs: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).chain(["{verb}".into()]).collect();
         let mut found = vec![];
-        for src in [include_str!("main.rs"), include_str!("index.rs"), include_str!("keyring.rs"), include_str!("limit.rs"), include_str!("marker.rs"), include_str!("places.rs"), include_str!("progress.rs"),
+        for src in [include_str!("main.rs"), include_str!("access.rs"), include_str!("index.rs"), include_str!("keyring.rs"), include_str!("limit.rs"), include_str!("marker.rs"), include_str!("places.rs"), include_str!("progress.rs"),
             include_str!("prune.rs"), include_str!("refusal.rs"), include_str!("repair.rs"), include_str!("retention.rs")] {
             // (a text goes on in the next line after a backslash)
             let mut text = String::new();
@@ -13655,7 +13713,7 @@ mod repo_tests {
     /// Mem refuses removals while set (tests holding serial() only).
     static CREATE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// A new volume's config caps both pack kinds' targets at 64 MiB: the number itself, so changing it is a decision.
+    /// A new volume's config caps both pack kinds' targets at 8 MiB: the number itself, so changing it is a decision.
     #[test]
     fn a_new_volume_caps_its_packs() {
         let be: std::sync::Arc<dyn rustic_core::WriteBackend> = std::sync::Arc::new(Mem::default());
@@ -13663,12 +13721,12 @@ mod repo_tests {
         // (the function init creates with)
         let repo = create_volume(repo, &Credentials::password("unit-pw")).unwrap();
         let c = repo.config();
-        assert_eq!(c.datapack_size_limit, Some(67_108_864));
-        assert_eq!(c.treepack_size_limit, Some(67_108_864));
+        assert_eq!(c.datapack_size_limit, Some(8_388_608));
+        assert_eq!(c.treepack_size_limit, Some(8_388_608));
     }
 
     /// The cap is what ends a data pack: with the starting target raised to 256 MiB (as a volume of many TB would have
-    /// grown to), the largest pack of 80 MB of new data is 64 MiB plus at most one 8 MiB chunk and the header; the same
+    /// grown to), the largest pack of 80 MB of new data is 8 MiB plus at most one 8 MiB chunk and the header; the same
     /// push without the cap makes a larger one (so the check can tell). Data only: the tree limit's enforcement is
     /// rustic's same code, not exercised here.
     #[test]
@@ -13702,8 +13760,8 @@ mod repo_tests {
         };
         let (capped, uncapped) = (largest(new_volume_config()), largest(ConfigOptions::default().set_datapack_size_limit(bytesize::ByteSize::gib(1))));
         // (a pack open for 5 minutes ends too, whatever its size: a push that slow makes either check fail)
-        let bound = 73 * 1024 * 1024;
-        assert!((67_108_864..=bound).contains(&capped), "the largest pack is {capped} bytes with the cap (or the push took over 5 minutes)");
+        let bound = 17 * 1024 * 1024;
+        assert!((8_388_608..=bound).contains(&capped), "the largest pack is {capped} bytes with the cap (or the push took over 5 minutes)");
         assert!(uncapped > bound, "without the cap the largest pack is only {uncapped} bytes: this test can't tell (or the push took over 5 minutes)");
     }
 
@@ -13771,7 +13829,7 @@ mod repo_tests {
                 .init(&Credentials::Masterkey(key.clone()), &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default()).unwrap();
             let creds = [("access_key_id", "unit-access-id"), ("secret_access_key", "unit-secret-key"), ("s3_endpoint", "http://127.0.0.1:9")]
                 .into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            let c = Conf { name: format!("unit-{name}"), vid: None, bucket: "unit".into(), creds, password: String::new() };
+            let c = Conf { name: format!("unit-{name}"), vid: None, bucket: "unit".into(), creds, renewed: None, password: String::new() };
             let tmp = std::env::temp_dir().join(format!("sbcloud-unit-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp).unwrap();
@@ -14312,6 +14370,23 @@ mod new_volume_password_tests {
         assert_eq!(first_gone(["base", "new"], |_| Ok(true)).unwrap(), None);
         assert!(first_gone(["base", "new"], |i| if i == "base" { Ok(true) } else { failed() }).is_err());
         assert!(first_gone(["base", "new"], |_| failed()).is_err());
+    }
+
+    #[test]
+    fn why_a_command_ended_goes_by_its_own_error() {
+        let asked = |message: &str| opendal::Error::new(opendal::ErrorKind::Unexpected, message.to_string());
+        let (away, unsent) = (asked("send http request").set_temporary(), asked("signing http request"));
+        let io = |errno| anyhow::Error::from(std::io::Error::from_raw_os_error(errno)).context("a folder");
+        let refused = opendal::Error::new(opendal::ErrorKind::PermissionDenied, "refused");
+        let unknown = HeadUnknown { text: "HEAD write".into(), by: refusal::Cause::by(&away) };
+        // (each with no request given up for want of access, and after one was: an error of this machine is none of them)
+        for (e, not, over) in [(said!(away, "HEAD: {away}"), Some("line"), Some("access")), (unknown.into(), Some("line"), Some("access")),
+            (said!(unsent, "HEAD: {unsent}"), None, Some("access")), (said!(refused, "HEAD: {refused}"), Some("refused"), Some("refused")),
+            (anyhow!("no folder missing"), None, None), (io(20), None, None), (io(13), None, None), (io(28), None, None),
+            (Err::<(), _>(std::io::Error::from_raw_os_error(13)).at("can't open", Path::new("/d")).unwrap_err().into(), None, None)] {
+            let by = refusal::of(&e);
+            assert_eq!((ended_why(&e, &by, false), ended_why(&e, &by, true)), (not, over), "{e:#}");
+        }
     }
 
     #[test]

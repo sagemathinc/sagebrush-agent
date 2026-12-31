@@ -2773,6 +2773,8 @@ dependencies = [
  "mimalloc",
  "opendal",
  "opendal-http-transport-reqwest",
+ "reqsign-aws-v4",
+ "reqsign-core",
  "reqwest",
  "rusqlite",
  "rustic_core",

@@ -19,12 +19,19 @@ $B push ~/some-folder --plan && $B push ~/some-folder
 ```
 
 The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at runtime only, never printed, and never
-put on a command line. Temporary credentials add a `session_token` line. The token, the secret and the access key id
+put on a command line. Temporary credentials add a `session_token` line, and may add `expires=<unix seconds>`, by this
+computer's clock: the file is then read again before that time, so whoever writes it renews it while a command runs
+(at least 2 minutes ahead, whole, by renaming a new file into place, with the same endpoint). `SBCLOUD_CREDS=-` takes them from standard input instead, so that they are in no file: one line of
+JSON with the same names, and another whenever they are renewed; closed, nothing more is asked of the storage. `--disk-wait` takes no
+file with `expires`, only standard input. With `--json`,
+`ended` says why a command stopped short, if it was the storage: `access` (it ended and wasn't renewed), `refused` (the credentials) or `line` (the
+storage wasn't reached, or too slowly). The token, the secret and the access key id
 are redacted from every message, and a value with a control character or any non-printable byte is refused when the
 file is read. A file that its group or others can read draws a warning. When S3 refuses the credentials, the command
 exits 1 and says so: expired or invalid, outside the credential's scope or revoked, or with no reason given. It never
-falls back to other credentials. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
-builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
+falls back to other credentials. The repository goes through an S3 backend of its own (`src/s3.rs`: a typed OpenDAL
+builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries), which began as a copy of
+the backup binary's `backup/src/s3.rs`: a repair in one of the two is looked at for the other.
 
 **A volume the browser wrote** (`v/<vid>/` in the bucket) is opened with `SBCLOUD_VID=<vid>` instead of
 `SBCLOUD_NAME`, read-only: `pull`, `ls`, `cat`, `log`, `diff` and `status` work; `init`, `push`, `sync`, `rm` and

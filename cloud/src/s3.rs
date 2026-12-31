@@ -49,13 +49,15 @@ pub const IN_FLIGHT_MIB_MAX: u64 = 1024;
 
 /// How packs go up where the line may be slow ([`UploadPlan::by_line`]). A store may cut an upload off after some minutes
 /// (sb-store: 9), so what is on its way at once has to fit the line: START uploads at first, one more whenever a pack took
-/// less than QUICK, half as many when one took longer than SLOW, and only one after a pack that wasn't through in TRY. So
-/// about QUICK's worth of the line is on its way, at most BY_LINE_BYTES. A pack that failed waits for a place and goes
+/// less than QUICK, half as many when one took longer than SLOW, and only one after a pack that failed when it had taken
+/// LATE already, by the store's cut or at TIMEOUT. (A pack has all of TIMEOUT, as in every save: one of 64 MB, as older
+/// volumes have them, takes 8 and a half minutes at 1 Mbit/s, and alone it gets through.) So about QUICK's worth of the
+/// line is on its way, at most BY_LINE_BYTES. A pack that failed waits for a place and goes
 /// again, TRIES times without any pack getting through in between.
 const START: usize = 2;
 const QUICK: Duration = Duration::from_secs(10);
 const SLOW: Duration = Duration::from_secs(60);
-const TRY: Duration = Duration::from_secs(8 * 60);
+const LATE: Duration = Duration::from_secs(8 * 60);
 const TRIES: u32 = 8;
 pub const BY_LINE_BYTES: u64 = 256 << 20;
 pub const BY_LINE_UPLOADS: usize = 8;
@@ -329,9 +331,12 @@ impl Uploads {
         loop {
             let began = self.place().await?;
             // (the save's own deadline, if it has one, holds for every try)
-            let r = match self.clone().gated("a pack upload", tokio::time::timeout(TRY, put())).await {
+            let slow = || (Failed { why: format!("a pack wasn't through in {} minutes: {NOT_REACHED}", began.elapsed().as_secs() / 60), again: true }, true);
+            let r = match self.clone().gated("a pack upload", tokio::time::timeout(TIMEOUT, put())).await {
+                // (cut off by the store, or by a proxy on the way)
+                Ok(Ok(Err(f))) if f.again && began.elapsed() >= LATE => Err(slow()),
                 Ok(Ok(r)) => r.map_err(|f| (f, false)),
-                Ok(Err(_)) => Err((Failed { why: format!("a pack wasn't through in {} minutes: {NOT_REACHED}", TRY.as_secs() / 60), again: true }, true)),
+                Ok(Err(_)) => Err(slow()),
                 Err(why) => Err((Failed { why, again: false }, false)),
             };
             self.learned(began, r.as_ref().map(|_| ()).map_err(|(_, late)| *late));
@@ -1098,6 +1103,15 @@ mod tests {
         let (r, line, _) = over(160_000, 0..0, 32, 6, 70 * MB);
         r.unwrap();
         assert!(line.cut.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[test]
+    fn a_pack_that_takes_nearly_as_long_as_a_request_may_gets_through_alone() {
+        // (64 MB at 1 Mbit/s: 512 seconds. The first two together are cut off by the store at 540, then each goes alone)
+        let (r, line, took) = over(125_000, 0..0, 32, 4, 64 * MB);
+        r.unwrap();
+        assert_eq!(line.cut.load(Ordering::SeqCst), 2);
+        assert!((540 + 4 * 512..540 + 4 * 512 + 30).contains(&took), "{took} s");
     }
 
     #[test]
